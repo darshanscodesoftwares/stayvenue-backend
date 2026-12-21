@@ -144,99 +144,130 @@ export function printInvoice(
       .text(value, x, y, { width: w, align });
   const heightFor = (value: string, w: number) =>
     pdf.font('Helvetica').fontSize(9).heightOfString(value, { width: w });
-  const bodyWidth = width / 2;
+
   pdf
     .font('Helvetica-Bold')
     .fontSize(17)
-    .text(title, margin, margin, { width, align: 'center' });
+    .text(title.toUpperCase(), margin, margin, { width, align: 'center' });
   let y = margin + 29;
+  const band = '#303437';
   const supplier = [
-    business.name,
     business.address,
     business.phone && 'Contact: ' + business.phone,
-    business.email && 'E-mail: ' + business.email,
-    business.gstin && 'GSTIN: ' + business.gstin,
+    business.email && 'Email: ' + business.email,
   ]
     .filter(Boolean)
     .join('\n');
   const buyer = [
-    'Buyer (Bill to)',
-    customer.name,
-    customer.address,
-    customer.mobile,
-    customer.email,
+    'Name: ' + customer.name,
+    customer.address && 'Address: ' + customer.address,
+    customer.mobile && 'Phone: ' + customer.mobile,
+    customer.email && 'Email: ' + customer.email,
   ]
     .filter(Boolean)
     .join('\n');
-  const reference = invoice.booking_reference || '—';
-  const logoOffset = business.logo ? 72 : 0;
-  const supplierHeight = Math.max(
-    105,
-    heightFor(supplier, bodyWidth - 18 - logoOffset) + 18,
+  const reverseLabel = (
+    value: string,
+    x: number,
+    top: number,
+    w: number,
+    align: 'left' | 'right' = 'left',
+    size = 9,
+  ) =>
+    pdf
+      .fillColor('#ffffff')
+      .font('Helvetica-Bold')
+      .fontSize(size)
+      .text(value, x, top, { width: w, align });
+  const gstin = business.gstin ? 'GSTIN ' + business.gstin : '';
+  const nameWidth = width - (gstin ? 162 : 16);
+  const bandHeight = Math.max(
+    25,
+    pdf
+      .font('Helvetica-Bold')
+      .fontSize(13)
+      .heightOfString(business.name, { width: nameWidth }) + 12,
   );
-  const buyerHeight = Math.max(62, heightFor(buyer, bodyWidth - 18) + 18);
-  const headerHeight = supplierHeight + buyerHeight;
-  box(margin, y, bodyWidth, supplierHeight);
-  box(margin, y + supplierHeight, bodyWidth, buyerHeight);
-  box(margin + bodyWidth, y, bodyWidth, headerHeight);
+  pdf.rect(margin, y, width, bandHeight).fill(band);
+  reverseLabel(business.name, margin + 8, y + 6, nameWidth, 'left', 13);
+  if (gstin) reverseLabel(gstin, margin + width - 145, y + 7, 137, 'right');
+  y += bandHeight;
+
+  const metaWidth = 164;
+  const supplierWidth = width - metaWidth;
+  const logoOffset = business.logo ? 65 : 0;
+  const metadata = [
+    ['Invoice No.', invoice.number ?? 'Assigned when issued'],
+    ['Invoice Date', invoice.invoice_day],
+    ...(invoice.booking_reference
+      ? [['Booking', invoice.booking_reference]]
+      : []),
+  ].map(([caption, value]) => ({
+    caption: caption ?? '',
+    value: value ?? '',
+    height: Math.max(22, heightFor(value ?? '', metaWidth - 78) + 12),
+  }));
+  const metadataHeight = metadata.reduce((total, row) => total + row.height, 0);
+  const supplierHeight = Math.max(
+    metadataHeight,
+    logoOffset + 10,
+    heightFor(supplier, supplierWidth - 16 - logoOffset) + 16,
+  );
+  box(margin, y, supplierWidth, supplierHeight);
+  box(margin + supplierWidth, y, metaWidth, supplierHeight);
   if (business.logo) {
     try {
       const data = business.logo.split(',')[1];
       if (data)
-        pdf.image(Buffer.from(data, 'base64'), margin + 8, y + 9, {
-          fit: [60, 60],
+        pdf.image(Buffer.from(data, 'base64'), margin + 8, y + 8, {
+          fit: [55, 55],
         });
     } catch {
-      // Continue with the business details if the logo cannot be decoded.
+      // Keep the supplier details visible if the saved logo cannot be decoded.
     }
   }
   label(
     supplier,
-    margin + 9 + logoOffset,
-    y + 9,
-    bodyWidth - 18 - logoOffset,
-    true,
+    margin + 8 + logoOffset,
+    y + 8,
+    supplierWidth - 16 - logoOffset,
   );
-  label(buyer, margin + 9, y + supplierHeight + 8, bodyWidth - 18);
-  const right = margin + bodyWidth;
-  const half = bodyWidth / 2;
-  box(right, y, half, 42);
-  box(right + half, y, half, 42);
-  label('Invoice No.', right + 8, y + 6, half - 16);
-  label(
-    invoice.number ?? 'Assigned when issued',
-    right + 8,
-    y + 21,
-    half - 16,
-    true,
-  );
-  label('Dated', right + half + 8, y + 6, half - 16);
-  label(invoice.invoice_day, right + half + 8, y + 21, half - 16, true);
-  box(right, y + 42, bodyWidth, 42);
-  label('Booking reference', right + 8, y + 48, bodyWidth - 16);
-  label(reference, right + 8, y + 63, bodyWidth - 16, true);
-  y += headerHeight;
+  let metaY = y;
+  const metaX = margin + supplierWidth;
+  for (const [index, row] of metadata.entries()) {
+    const height =
+      index === metadata.length - 1 ? y + supplierHeight - metaY : row.height;
+    box(metaX, metaY, 66, height);
+    box(metaX + 66, metaY, metaWidth - 66, height);
+    label(row.caption, metaX + 6, metaY + 6, 54, true);
+    label(row.value, metaX + 72, metaY + 6, metaWidth - 78);
+    metaY += height;
+  }
+  y += supplierHeight;
+  const buyerHeight = heightFor(buyer, width - 16) + 34;
+  box(margin, y, width, buyerHeight);
+  label('Customer Details', margin + 8, y + 7, width - 16, true);
+  label(buyer, margin + 8, y + 22, width - 16);
+  y += buyerHeight + 12;
   const columns = [31, width - 31 - 100 - 90 - 96, 100, 90, 96];
   const cells = (values: string[], h: number, header = false) => {
     let x = margin;
     columns.forEach((w, index) => {
-      if (header) pdf.rect(x, y, w, h).fill('#eef3ef');
-      box(x, y, w, h);
-      label(
-        values[index] ?? '',
-        x + 6,
-        y + 6,
-        w - 12,
-        header,
-        index > 1 ? 'right' : 'left',
-      );
+      const align = index > 1 ? 'right' : 'left';
+      if (header) {
+        pdf.rect(x, y, w, h).fill(band);
+        reverseLabel(values[index] ?? '', x + 6, y + 6, w - 12, align);
+      } else {
+        box(x, y, w, h);
+        label(values[index] ?? '', x + 6, y + 6, w - 12, false, align);
+      }
       x += w;
     });
     y += h;
   };
   const tableHeader = () =>
     cells(
-      ['#', 'Room / venue / service', 'Duration / count', 'Rate', 'Amount'],
+      ['No.', 'Description of Services', 'Duration / Count', 'Rate', 'Amount'],
       24,
       true,
     );
@@ -270,18 +301,6 @@ export function printInvoice(
       h,
     );
   }
-  // Keep a generous writing area on short invoices, like the printed reference.
-  const remainingSummary = 245;
-  const blankHeight = Math.max(0, bottom - remainingSummary - y);
-  if (blankHeight > 0) {
-    let x = margin;
-    for (const columnWidth of columns) {
-      box(x, y, columnWidth, blankHeight);
-      x += columnWidth;
-    }
-    y += blankHeight;
-  }
-  if (y + 190 > bottom) turnPage();
   const totals = [
     ['Line subtotal', amount(invoice.subtotal)],
     ...(invoice.package_price === null
@@ -296,50 +315,91 @@ export function printInvoice(
           ['Tax (' + Number(invoice.tax_rate) + '%)', amount(invoice.tax)],
         ]
       : []),
-    ['Total', `${invoice.currency} ${amount(invoice.total)}`],
+    ['Total Invoice Value', `${invoice.currency} ${amount(invoice.total)}`],
     ['Payments received (net)', amount(invoice.paid)],
     ['Balance due', `${invoice.currency} ${amount(invoice.balance)}`],
   ];
-  for (const [caption, value] of totals) {
-    const strong = caption === 'Total' || caption === 'Balance due';
-    box(margin, y, width, 20);
-    label(caption ?? '', margin + 8, y + 5, width - 110, strong);
-    label(value ?? '', margin + width - 116, y + 5, 108, strong, 'right');
-    y += 20;
-  }
   const words =
-    'Amount chargeable (in words): ' +
-    moneyWords(invoice.total, invoice.currency);
+    'Amount in words: ' + moneyWords(invoice.total, invoice.currency);
   const wordsHeight = heightFor(words, width - 16) + 16;
+  const bank = business.bank_details
+    ? 'Bank Details\n' + business.bank_details
+    : '';
+  const footer = business.invoice_footer;
+  const bankWidth = width * 0.56;
+  const signatory = 'For ' + business.name;
+  const footerHeight = Math.max(
+    68,
+    heightFor(bank, bankWidth - 16) + 16,
+    heightFor(signatory, width - bankWidth - 16) + 54,
+  );
+  const declarationHeight = footer ? heightFor(footer, width - 16) + 29 : 0;
+  const summaryHeight =
+    totals.length * 19 + wordsHeight + footerHeight + declarationHeight;
+  const blankHeight = Math.max(
+    0,
+    Math.min(155, bottom - y - summaryHeight - 6),
+  );
+  if (blankHeight) cells([], blankHeight);
+  if (y + summaryHeight > bottom) turnPage();
+  for (const [caption, value] of totals) {
+    if (caption === 'Total Invoice Value') {
+      pdf.rect(margin, y, width, 19).fill(band);
+      reverseLabel(caption, margin + 8, y + 5, width - 124);
+      reverseLabel(value ?? '', margin + width - 116, y + 5, 108, 'right');
+    } else {
+      box(margin, y, width, 19);
+      label(
+        caption ?? '',
+        margin + 8,
+        y + 5,
+        width - 124,
+        caption === 'Balance due',
+      );
+      label(
+        value ?? '',
+        margin + width - 116,
+        y + 5,
+        108,
+        caption === 'Balance due',
+        'right',
+      );
+    }
+    y += 19;
+  }
   box(margin, y, width, wordsHeight);
   label(words, margin + 8, y + 7, width - 16, true);
   y += wordsHeight;
-  const footer = business.invoice_footer || 'Generated by StayVenue.';
-  const bank = business.bank_details
-    ? 'Payment details\n' + business.bank_details
-    : 'Authorised signature';
-  const footerHeight = Math.max(
-    77,
-    heightFor(footer, bodyWidth - 16) + 25,
-    heightFor(bank, bodyWidth - 16) + 25,
-  );
-  if (y + footerHeight > bottom) turnPage();
-  box(margin, y, bodyWidth, footerHeight);
-  box(margin + bodyWidth, y, bodyWidth, footerHeight);
-  label(footer, margin + 8, y + 8, bodyWidth - 16);
-  label(bank, margin + bodyWidth + 8, y + 8, bodyWidth - 16);
-  label(
-    'Customer signature',
-    margin + 8,
-    y + footerHeight - 15,
-    bodyWidth - 16,
-  );
-  if (business.bank_details)
+  if (footer) {
+    box(margin, y, width, declarationHeight);
     label(
-      'Authorised signature',
-      margin + bodyWidth + 8,
-      y + footerHeight - 15,
-      bodyWidth - 16,
+      'Declaration / Terms and Conditions',
+      margin + 8,
+      y + 6,
+      width - 16,
+      true,
     );
+    label(footer, margin + 8, y + 18, width - 16);
+    y += declarationHeight;
+  }
+  box(margin, y, bankWidth, footerHeight);
+  box(margin + bankWidth, y, width - bankWidth, footerHeight);
+  label(bank, margin + 8, y + 8, bankWidth - 16);
+  label(
+    signatory,
+    margin + bankWidth + 8,
+    y + 8,
+    width - bankWidth - 16,
+    true,
+    'right',
+  );
+  label(
+    'Authorised Signatory',
+    margin + bankWidth + 8,
+    y + footerHeight - 16,
+    width - bankWidth - 16,
+    true,
+    'right',
+  );
   pdf.end();
 }
