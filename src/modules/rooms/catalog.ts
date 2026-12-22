@@ -62,7 +62,8 @@ const definitions = {
     join: 'JOIN room_categories category ON category.id=c.category_id JOIN room_state state ON state.id=c.id',
     schema: z.object({
       number: name,
-      category_id: id,
+      category_id: id.optional(),
+      category_name: name.optional(),
       ...price,
       capacity,
       floor: text,
@@ -206,7 +207,28 @@ for (const [route, config] of Object.entries(definitions)) {
                   )
                 ).currency
               : null;
-          const data = currency ? { ...payload, currency } : payload;
+          const data = currency ? { ...payload, currency } : { ...payload };
+          if (route === 'rooms' && !statusOnly) {
+            const room = definitions.rooms.schema.parse(payload);
+            if (room.category_name) {
+              const category = await one<{ id: string }>(
+                client,
+                `INSERT INTO room_categories (name, default_price, capacity)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (name) DO UPDATE SET name=EXCLUDED.name
+                 RETURNING id`,
+                [room.category_name, room.default_price, room.capacity],
+              );
+              Object.assign(data, { category_id: category.id });
+              Reflect.deleteProperty(data, 'category_name');
+            } else if (!room.category_id) {
+              throw new ApiError(
+                422,
+                'ROOM_TYPE_REQUIRED',
+                'Enter a room type.',
+              );
+            }
+          }
           const keys = Object.keys(data);
           const values = Object.values(data);
           const record = updating
