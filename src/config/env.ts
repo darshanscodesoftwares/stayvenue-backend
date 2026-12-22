@@ -24,7 +24,7 @@ const envSchema = z.object({
     .enum(['development', 'test', 'production'])
     .default('development'),
   PORT: portNumber.default(5011),
-  APP_NAME: z.string().trim().min(1).default('StayVenue'),
+  APP_NAME: z.string().trim().min(1).default('SRI RANGA COMPLEX'),
   FRONTEND_URL: httpOrigin.default('http://localhost:5188'),
 });
 
