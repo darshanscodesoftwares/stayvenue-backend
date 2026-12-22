@@ -66,6 +66,32 @@ export const settingsRouter = Router();
 settingsRouter.get('/', async (_req, res) =>
   send(res, await one<Settings>(db(), settingsSql)),
 );
+const cancellationValue = z.number().int().min(0).max(100);
+const cancellationRules = z.object({
+  graceHours: cancellationValue,
+  beforeArrival: cancellationValue,
+  lateHours: cancellationValue,
+  lateFee: cancellationValue,
+  afterArrival: cancellationValue,
+  noShowHours: cancellationValue,
+  noShowFee: cancellationValue,
+});
+
+settingsRouter.patch('/cancellation-policy', adminOnly, async (req, res) => {
+  const rules = cancellationRules.parse(req.body);
+  const result = await transaction(async (client) => {
+    await client.query(
+      'UPDATE business_settings SET cancellation_policy=$1 WHERE id',
+      [JSON.stringify(rules)],
+    );
+    await audit(client, account(res).id, 'updated', 'settings', null, {
+      field: 'cancellation_policy',
+    });
+    return one<Settings>(client, settingsSql);
+  });
+  send(res, result);
+});
+
 settingsRouter.put('/', adminOnly, async (req, res) => {
   const input = schema.parse(req.body);
   const result = await transaction(async (client) => {
@@ -80,7 +106,11 @@ settingsRouter.put('/', adminOnly, async (req, res) => {
         'INVALID_TIMEZONE',
         'Enter a valid IANA timezone, such as Asia/Kolkata.',
       );
-    const keys = Object.keys(input) as Array<keyof typeof input>;
+    const keys = (Object.keys(input) as Array<keyof typeof input>).filter(
+      (key) =>
+        key !== 'cancellation_policy' ||
+        req.body.cancellation_policy !== undefined,
+    );
     await client.query(
       `UPDATE business_settings SET ${keys.map((key, index) => `${key}=$${index + 1}`).join(', ')} WHERE id`,
       keys.map((key) => input[key]),
