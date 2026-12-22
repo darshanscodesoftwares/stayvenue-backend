@@ -79,7 +79,11 @@ async function snapshotSettings(client: Db) {
 async function invoiceDetail(client: Db, invoiceId: string) {
   const head = await one<InvoiceHead>(
     client,
-    'SELECT *,invoice_date::text AS invoice_day FROM invoice_summary WHERE id=$1',
+    `SELECT summary.*,summary.invoice_date::text AS invoice_day,
+       cancellation.details AS cancellation, booking.cancelled_reason AS cancellation_reason
+       FROM invoice_summary summary
+       LEFT JOIN booking_cancellations cancellation ON cancellation.booking_id=summary.booking_id
+       LEFT JOIN bookings booking ON booking.id=summary.booking_id WHERE summary.id=$1`,
     [invoiceId],
   );
   const { customer_snapshot, business_snapshot, ...publicHead } = head;
@@ -88,7 +92,7 @@ async function invoiceDetail(client: Db, invoiceId: string) {
     [invoiceId],
   );
   const payments = await client.query(
-    `SELECT id,receipt_number,method,amount,net,refunded,reference,notes,received_at,currency FROM payment_balances
+    `SELECT id,receipt_number,method,amount,net,refunded,reference,notes,received_at,currency,refundable_payment(id) AS refundable_amount FROM payment_balances
       WHERE kind='payment' AND (invoice_id=$1 OR booking_id=$2) ORDER BY received_at DESC`,
     [invoiceId, head.booking_id],
   );

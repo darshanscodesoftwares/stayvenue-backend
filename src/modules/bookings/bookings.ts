@@ -1,3 +1,8 @@
+import {
+  cancellationLocalTime,
+  cancellationPolicy,
+  cancellationPreview,
+} from '../cancellation/policy.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
@@ -89,13 +94,24 @@ type Summary = {
 };
 
 export async function bookingDetail(runner: Db, bookingId: string) {
-  const booking = await one(
+  const booking = await one<
+    {
+      invoice_status: string | null;
+      invoice_total: string | null;
+      total: string;
+      created_at: Date;
+      starts_local: string;
+      cancellation_policy: string | null;
+    } & Record<string, unknown>
+  >(
     runner,
     `SELECT b.*,
     to_char(b.starts_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS starts_local,
     to_char(b.ends_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS ends_local,
-    head.lodging_guests, i.id AS invoice_id, i.status AS invoice_status, i.balance AS invoice_balance
+    head.lodging_guests, policy.policy AS cancellation_policy, cancellation.details AS cancellation, i.total AS invoice_total, i.id AS invoice_id, i.status AS invoice_status, i.balance AS invoice_balance
     FROM booking_summary b JOIN bookings head ON head.id=b.id CROSS JOIN business_settings s
+    LEFT JOIN booking_policies policy ON policy.booking_id=b.id
+    LEFT JOIN booking_cancellations cancellation ON cancellation.booking_id=b.id
     LEFT JOIN invoice_summary i ON i.booking_id=b.id AND i.status <> 'cancelled' WHERE b.id=$1 AND s.id`,
     [bookingId],
   );
@@ -107,7 +123,7 @@ export async function bookingDetail(runner: Db, bookingId: string) {
     [bookingId],
   );
   const payments = await runner.query(
-    `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency
+    `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency,refundable_payment(p.id) AS refundable_amount
       FROM payment_balances p WHERE p.booking_id=$1 ORDER BY p.received_at DESC`,
     [bookingId],
   );
@@ -458,7 +474,12 @@ const transitions: Record<Status, Status[]> = {
 bookingRouter.post('/:id/status', async (req, res) => {
   const bookingId = paramId(req);
   const input = z
-    .object({ status, reason: reasons.shape.reason.optional() })
+    .object({
+      status,
+      reason: reasons.shape.reason.optional(),
+      cause: z.enum(['guest', 'property', 'no-show']).default('guest'),
+      expected_total: z.coerce.number().nonnegative().optional(),
+    })
     .parse(req.body);
   if (input.status === 'cancelled' && !input.reason)
     throw new ApiError(
@@ -479,33 +500,74 @@ bookingRouter.post('/:id/status', async (req, res) => {
         'This status change is unavailable.',
       );
     if (input.status === 'cancelled') {
-      const invoice = await client.query(
-        "SELECT id FROM invoices WHERE booking_id=$1 AND status='issued'",
-        [bookingId],
+      const current = await bookingDetail(client, bookingId);
+      const settings = await one<Settings>(client, settingsSql);
+      const cancellation = cancellationPreview(
+        {
+          status: booking.status,
+          total:
+            current.invoice_status === 'issued'
+              ? String(current.invoice_total)
+              : String(current.total),
+          created_at: new Date(current.created_at).toISOString(),
+          starts_local: current.starts_local,
+          items: current.items,
+        },
+        cancellationPolicy(
+          current.cancellation_policy ?? settings.cancellation_policy,
+        ),
+        input.cause,
+        cancellationLocalTime(settings.timezone),
       );
-      if (invoice.rowCount)
+      if (
+        input.expected_total !== undefined &&
+        input.expected_total !== cancellation.total
+      )
         throw new ApiError(
           409,
-          'ISSUED_INVOICE',
-          'Cancel the issued invoice before cancelling this booking.',
+          'CANCELLATION_CHANGED',
+          'The cancellation amount changed. Reopen the review.',
         );
+      await client.query(
+        'INSERT INTO booking_cancellations(booking_id,details) VALUES($1,$2)',
+        [bookingId, cancellation],
+      );
       await client.query(
         'UPDATE booking_items SET reserved=false WHERE booking_id=$1',
         [bookingId],
       );
-      const cancelledDraft = await client.query<{ id: string }>(
-        "UPDATE invoices SET status='cancelled',cancelled_reason=$2,updated_at=now() WHERE booking_id=$1 AND status='draft' RETURNING id",
-        [bookingId, input.reason],
+      const drafts = await client.query<{ id: string }>(
+        "SELECT id FROM invoices WHERE booking_id=$1 AND status='draft' FOR UPDATE",
+        [bookingId],
       );
-      if (cancelledDraft.rows[0]) {
-        await audit(
-          client,
-          account(res).id,
-          'cancelled',
-          'invoice',
-          cancelledDraft.rows[0].id,
-          { reason: input.reason },
-        );
+      for (const draft of drafts.rows) {
+        if (cancellation.total === 0) {
+          await client.query(
+            "UPDATE invoices SET status='cancelled',cancelled_reason=$2 WHERE id=$1",
+            [draft.id, input.reason],
+          );
+        } else {
+          await client.query('DELETE FROM invoice_items WHERE invoice_id=$1', [
+            draft.id,
+          ]);
+          for (const [position, line] of [
+            {
+              description: 'Used stay and services',
+              amount: cancellation.used,
+            },
+            { description: 'Cancellation fee', amount: cancellation.fee },
+          ].entries()) {
+            if (line.amount > 0)
+              await client.query(
+                "INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position) VALUES($1,'service',$2,1,'item',$3,$4)",
+                [draft.id, line.description, line.amount, position],
+              );
+          }
+          await client.query(
+            'UPDATE invoices SET package_price=NULL,discount_value=0,tax_rate=0 WHERE id=$1',
+            [draft.id],
+          );
+        }
       }
     }
     await client.query(

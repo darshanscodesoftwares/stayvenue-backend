@@ -94,7 +94,7 @@ paymentRouter.get('/', async (req, res) => {
   send(
     res,
     await paginate(
-      `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.currency,p.reference,p.notes,p.received_at,
+      `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.currency,p.reference,p.notes,p.received_at,refundable_payment(p.id) AS refundable_amount,
     coalesce(i.number,b.reference) AS target_reference,c.name AS customer_name
     FROM payment_balances p LEFT JOIN bookings b ON b.id=p.booking_id LEFT JOIN invoices i ON i.id=p.invoice_id
     JOIN customers c ON c.id=coalesce(b.customer_id,i.customer_id) CROSS JOIN business_settings s
@@ -150,8 +150,14 @@ paymentRouter.post('/', async (req, res) => {
       }
       return { record: prior, reused: true };
     }
+    const cancelledBooking = target.booking
+      ? await client.query(
+          'SELECT booking_id FROM booking_cancellations WHERE booking_id=$1',
+          [target.booking],
+        )
+      : null;
     if (
-      target.status === 'cancelled' ||
+      (target.status === 'cancelled' && !cancelledBooking?.rowCount) ||
       (input.parent_type === 'invoice' && target.status !== 'issued')
     ) {
       throw new ApiError(
@@ -177,7 +183,15 @@ paymentRouter.post('/', async (req, res) => {
         'This payment method is disabled in Settings.',
       );
     let balance = target.balance;
-    if (input.parent_type === 'booking') {
+    if (cancelledBooking?.rowCount) {
+      const settlement = await one<{ balance: string }>(
+        client,
+        'SELECT balance FROM booking_summary WHERE id=$1',
+        [target.booking],
+      );
+      balance = settlement.balance;
+    }
+    if (input.parent_type === 'booking' && !cancelledBooking?.rowCount) {
       const activeInvoice = await client.query<{
         balance: string;
         status: string;
@@ -276,7 +290,7 @@ paymentRouter.post('/:id/refunds', adminOnly, async (req, res) => {
     }
     const { over } = await one<{ over: boolean }>(
       client,
-      'SELECT $2::numeric>net AS over FROM payment_balances WHERE id=$1',
+      'SELECT $2::numeric>refundable_payment(id) AS over FROM payment_balances WHERE id=$1',
       [paymentId, input.amount],
     );
     if (over)
