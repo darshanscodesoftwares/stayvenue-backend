@@ -2,7 +2,7 @@ import bcrypt from 'bcrypt';
 import { Router } from 'express';
 import type { Request, RequestHandler } from 'express';
 import jwt from 'jsonwebtoken';
-import { rateLimit } from 'express-rate-limit';
+import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
 import { audit, db, one, transaction } from '../../database/query.js';
@@ -83,6 +83,17 @@ function tokenSession(req: Request): string | undefined {
   }
 }
 
+/**
+ * Whose request allowance to use. Everyone reaches the API through the same
+ * proxies, so signed-in people are told apart by their session, not address.
+ */
+export function rateLimitKey(req: Request) {
+  const session = tokenSession(req);
+  return session
+    ? 'session:' + session
+    : 'address:' + ipKeyGenerator(req.ip ?? '');
+}
+
 export const checkOrigin: RequestHandler = (req, _res, next) => {
   const origin = req.get('origin');
   if (
@@ -138,6 +149,13 @@ const loginLimit = rateLimit({
   standardHeaders: 'draft-8',
   legacyHeaders: false,
   skipSuccessfulRequests: true,
+  // Failed attempts count per account, so one person cannot lock out the rest.
+  keyGenerator: (req) => {
+    const address = email.safeParse((req.body as { email?: unknown })?.email);
+    return address.success
+      ? 'account:' + address.data
+      : 'address:' + ipKeyGenerator(req.ip ?? '');
+  },
   handler: (_req, res) =>
     res
       .status(429)

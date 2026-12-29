@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import { env } from './config/env.js';
 import { errorHandler, notFound } from './middleware/errorHandler.js';
 import { requestLogger } from './middleware/requestLogger.js';
+import { rateLimitKey } from './modules/auth/auth.js';
 import { apiV1 } from './routes/index.js';
 import { errorResponse } from './utils/apiResponse.js';
 
@@ -19,6 +20,7 @@ app.use(
   rateLimit({
     windowMs: 60_000,
     limit: 120,
+    keyGenerator: rateLimitKey,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
     skip: (req) =>
