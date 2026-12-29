@@ -16,6 +16,7 @@
     "start": "node dist/server.js",
     "migrate": "tsx src/database/scripts/migrate.ts",
     "admin:create": "tsx src/database/scripts/createAdmin.ts",
+    "start:render": "npm run migrate && npm run admin:create -- --if-missing && exec node dist/server.js",
     "seed:demo": "tsx src/database/scripts/seedDemo.ts",
     "test:workflow": "node tests/workflow.mjs"
   },

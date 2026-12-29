@@ -22,6 +22,22 @@ export function getDatabasePool(): Pool {
     return pool;
   }
 
+  // Hosts such as Render provide one connection URL. Local setups use DB_*.
+  const connectionString = process.env.DATABASE_URL?.trim();
+  pool = new Pool({
+    ...(connectionString ? { connectionString } : separateSettings()),
+    max: 10,
+    connectionTimeoutMillis: 5000,
+    keepAlive: true,
+  });
+  pool.on('error', (error) => {
+    console.error('Idle PostgreSQL connection failed', error.message);
+  });
+
+  return pool;
+}
+
+function separateSettings() {
   const parsed = databaseEnv.safeParse(process.env);
 
   if (!parsed.success) {
@@ -32,21 +48,13 @@ export function getDatabasePool(): Pool {
   }
 
   const config = parsed.data;
-  pool = new Pool({
+  return {
     host: config.DB_HOST,
     port: config.DB_PORT,
     user: config.DB_USER,
     password: config.DB_PASSWORD,
     database: config.DB_NAME,
-    max: 10,
-    connectionTimeoutMillis: 5000,
-    keepAlive: true,
-  });
-  pool.on('error', (error) => {
-    console.error('Idle PostgreSQL connection failed', error.message);
-  });
-
-  return pool;
+  };
 }
 
 export function closeDatabasePool(): Promise<void> {

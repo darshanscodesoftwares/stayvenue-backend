@@ -1,0 +1,43 @@
+# Render Blueprint: free web service and free PostgreSQL database.
+# Free databases expire 30 days after creation and have no backups.
+databases:
+  - name: src-db
+    plan: free
+    region: singapore
+    databaseName: stayvenue
+    user: src_app
+
+services:
+  - type: web
+    name: sri-ranga-complex-api
+    runtime: node
+    plan: free
+    region: singapore
+    branch: main
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm run start:render
+    healthCheckPath: /api/v1/health
+    envVars:
+      - key: NODE_VERSION
+        value: 22.14.0
+      - key: NODE_ENV
+        value: production
+      - key: APP_NAME
+        value: SRI RANGA COMPLEX
+      - key: FRONTEND_URL
+        value: https://sri-ranga-complex.vercel.app
+      - key: DATABASE_URL
+        fromDatabase:
+          name: src-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: JWT_EXPIRES_IN
+        value: 1d
+      - key: ADMIN_NAME
+        value: SRC Admin
+      # Render asks for these two when the Blueprint is created.
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false

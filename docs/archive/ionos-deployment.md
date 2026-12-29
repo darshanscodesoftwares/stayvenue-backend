@@ -1,3 +1,6 @@
+> **Archived 29 December 2026. Do not follow.** The IONOS server and the mycarboy.in subdomain are no longer available. SRC now deploys to Render: see [DEPLOYMENT.md](../../DEPLOYMENT.md).
+> The old Vercel rewrite destination was `https://api-src.mycarboy.in/api/:path*`.
+
 # Sri Ranga Complex deployment handoff
 
 ## Goal
