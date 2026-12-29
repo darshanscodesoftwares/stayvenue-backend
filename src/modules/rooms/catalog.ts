@@ -22,6 +22,15 @@ import { onceTransaction } from '../../database/idempotency.js';
 
 const capacity = z.coerce.number().int().min(1).max(100000);
 const price = { default_price: money };
+const gstin = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .regex(
+    /^(\d{2}[A-Z]{5}\d{4}[A-Z][A-Z\d]Z[A-Z\d])?$/,
+    'Enter a 15-character GSTIN, or leave it empty',
+  )
+  .default('');
 const base = {
   name,
   description: text,
@@ -41,6 +50,7 @@ const definitions = {
       email: optionalEmail,
       address: text,
       identity_reference: z.string().trim().max(80).default(''),
+      gstin,
       notes: text,
     }),
     restricted: false,
@@ -85,6 +95,22 @@ const definitions = {
       ...base,
       capacity,
       pricing_type: z.enum(['hourly', 'session', 'full_day', 'custom']),
+    }),
+    restricted: true,
+  },
+  shops: {
+    table: 'shops',
+    label: 'number',
+    search: "c.number || ' ' || c.business_type",
+    select: 'c.*',
+    join: '',
+    schema: z.object({
+      number: name,
+      business_type: z.string().trim().max(160).default(''),
+      area: z.string().trim().max(160).default(''),
+      ...price,
+      notes: text,
+      active: base.active,
     }),
     restricted: true,
   },

@@ -27,11 +27,16 @@ import { printInvoice } from './print.js';
 
 const invoiceStatus = z.enum(['draft', 'issued', 'cancelled']);
 const invoiceLine = z.object({
-  kind: z.enum(['lodging', 'venue', 'service']).default('service'),
+  kind: z.enum(['lodging', 'venue', 'service', 'rent']).default('service'),
   description: name,
   quantity: quantity.default('1'),
   unit: name.default('item'),
   unit_price: money,
+  hsn: z
+    .string()
+    .trim()
+    .regex(/^(\d{4,8})?$/, 'Enter a 4 to 8 digit HSN/SAC code')
+    .default(''),
 });
 const invoiceInput = z.object({
   customer_id: id,
@@ -70,7 +75,7 @@ export type InvoiceItem = z.infer<typeof invoiceLine> & {
 async function customerDetails(client: Db, id: string) {
   return one<Record<string, string>>(
     client,
-    'SELECT name,mobile,email,address FROM customers WHERE id=$1',
+    'SELECT name,mobile,email,address,gstin FROM customers WHERE id=$1',
     [id],
   );
 }
@@ -97,12 +102,22 @@ async function invoiceDetail(client: Db, invoiceId: string) {
       WHERE kind='payment' AND (invoice_id=$1 OR booking_id=$2) ORDER BY received_at DESC`,
     [invoiceId, head.booking_id],
   );
+  const rental = await client.query<{
+    shop: string;
+    month: string;
+    month_label: string;
+  }>(
+    `SELECT shop,to_char(month,'YYYY-MM') AS month,to_char(month,'FMMonth YYYY') AS month_label
+      FROM rental_invoices WHERE invoice_id=$1`,
+    [invoiceId],
+  );
   const customer =
     customer_snapshot ?? (await customerDetails(client, head.customer_id));
   const business = business_snapshot ?? (await snapshotSettings(client));
   return {
     ...publicHead,
     gst_breakdown: await gstBreakdown(client, invoiceId, 'invoice'),
+    rental: rental.rows[0],
     items: lines.rows,
     payments: payments.rows,
     customer,
@@ -129,15 +144,15 @@ async function lockInvoice(client: Db, invoiceId: string) {
   );
 }
 
-async function setItems(
+export async function setItems(
   client: Db,
   invoiceId: string,
   items: z.output<typeof invoiceLine>[],
 ) {
   for (const [index, item] of items.entries()) {
     await client.query(
-      `INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position)
-      VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      `INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position,hsn)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8)`,
       [
         invoiceId,
         item.kind,
@@ -146,6 +161,7 @@ async function setItems(
         item.unit,
         item.unit_price,
         index,
+        item.hsn,
       ],
     );
   }
@@ -278,6 +294,16 @@ for (const method of ['post', 'put'] as const) {
             409,
             'BOOKING_CUSTOMER',
             'The customer is fixed by the booking.',
+          );
+        const rental = await client.query(
+          'SELECT 1 FROM rental_invoices WHERE invoice_id=$1',
+          [invoiceId],
+        );
+        if (rental.rowCount && prior.customer_id !== input.customer_id)
+          throw new ApiError(
+            409,
+            'RENTAL_CUSTOMER',
+            'The customer is fixed by the shop rental.',
           );
         await client.query(
           `UPDATE invoices SET customer_id=$1,invoice_date=$2,package_price=$3,discount_type=$4,

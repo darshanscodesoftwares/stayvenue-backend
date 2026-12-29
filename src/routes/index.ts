@@ -10,6 +10,7 @@ import { invoiceRouter } from '../modules/invoices/invoices.js';
 import { paymentRouter } from '../modules/payments/payments.js';
 import { catalogRouter } from '../modules/rooms/catalog.js';
 import { analyticsRouter } from '../modules/dashboard/analytics.js';
+import { rentalRouter } from '../modules/rentals/rentals.js';
 import { offlineRouter } from '../modules/offline/snapshot.js';
 
 import { Router } from 'express';
@@ -31,5 +32,6 @@ apiV1.use('/settings', settingsRouter);
 apiV1.use('/bookings', bookingRouter);
 apiV1.use('/invoices', invoiceRouter);
 apiV1.use('/payments', paymentRouter);
+apiV1.use('/rentals', rentalRouter);
 apiV1.use('/offline', offlineRouter);
 apiV1.use(catalogRouter, analyticsRouter);

@@ -118,6 +118,7 @@ export function printInvoice(
   const bottom = pdf.page.height - margin;
   const business = invoice.business;
   const customer = invoice.customer;
+  const rental = invoice.rental;
   const title =
     invoice.status === 'cancelled'
       ? 'Cancelled invoice'
@@ -160,6 +161,7 @@ export function printInvoice(
     .join('\n');
   const buyer = [
     'Name: ' + customer.name,
+    customer.gstin && 'GSTIN: ' + customer.gstin,
     customer.address && 'Address: ' + customer.address,
     customer.mobile && 'Phone: ' + customer.mobile,
     customer.email && 'Email: ' + customer.email,
@@ -201,6 +203,12 @@ export function printInvoice(
     ['Invoice Date', invoice.invoice_day],
     ...(invoice.booking_reference
       ? [['Booking', invoice.booking_reference]]
+      : []),
+    ...(rental
+      ? [
+          ['Bill Month', rental.month_label],
+          ['Shop', rental.shop],
+        ]
       : []),
   ].map(([caption, value]) => ({
     caption: caption ?? '',
@@ -249,7 +257,21 @@ export function printInvoice(
   label('Customer Details', margin + 8, y + 7, width - 16, true);
   label(buyer, margin + 8, y + 22, width - 16);
   y += buyerHeight + 12;
-  const columns = [31, width - 31 - 100 - 90 - 96, 100, 90, 96];
+  if (rental) {
+    label(
+      ('Shop rent and maintenance - ' + rental.month_label).toUpperCase(),
+      margin,
+      y - 2,
+      width,
+      true,
+      'center',
+    );
+    y += 16;
+  }
+  // Rental bills follow SRC's own tax invoice: HSN/SAC code and amount.
+  const columns = rental
+    ? [31, width - 31 - 90 - 110, 90, 110]
+    : [31, width - 31 - 100 - 90 - 96, 100, 90, 96];
   const cells = (values: string[], h: number, header = false) => {
     let x = margin;
     columns.forEach((w, index) => {
@@ -267,7 +289,15 @@ export function printInvoice(
   };
   const tableHeader = () =>
     cells(
-      ['No.', 'Description of Services', 'Duration / Count', 'Rate', 'Amount'],
+      rental
+        ? ['No.', 'Description of Services', 'HSN/SAC', 'Taxable Amount']
+        : [
+            'No.',
+            'Description of Services',
+            'Duration / Count',
+            'Rate',
+            'Amount',
+          ],
       24,
       true,
     );
@@ -277,7 +307,15 @@ export function printInvoice(
   };
   tableHeader();
   for (const [index, item] of invoice.items.entries()) {
-    const description = `${item.kind === 'lodging' ? 'Lodging' : item.kind === 'venue' ? 'Venue' : 'Service'} · ${item.description}`;
+    const kind = {
+      lodging: 'Lodging',
+      venue: 'Venue',
+      service: 'Service',
+      rent: 'Rent',
+    }[item.kind];
+    const description = rental
+      ? item.description
+      : `${kind} · ${item.description}`;
     const h = Math.max(
       25,
       heightFor(description, (columns[1] ?? 0) - 12) + 13,
@@ -291,16 +329,26 @@ export function printInvoice(
       tableHeader();
     }
     cells(
-      [
-        String(index + 1),
-        description,
-        String(Number(item.quantity)) + ' ' + item.unit,
-        amount(item.unit_price),
-        amount(item.amount),
-      ],
+      rental
+        ? [String(index + 1), description, item.hsn, amount(item.amount)]
+        : [
+            String(index + 1),
+            description,
+            String(Number(item.quantity)) + ' ' + item.unit,
+            amount(item.unit_price),
+            amount(item.amount),
+          ],
       h,
     );
   }
+  const roundOff = rental
+    ? Math.round(
+        (Number(invoice.total) -
+          Number(invoice.taxable) -
+          Number(invoice.tax)) *
+          100,
+      ) / 100
+    : 0;
   const totals = [
     ['Line subtotal', amount(invoice.subtotal)],
     ...(invoice.package_price === null
@@ -324,6 +372,7 @@ export function printInvoice(
             ['Tax (' + Number(invoice.tax_rate) + '%)', amount(invoice.tax)],
           ]
         : []),
+    ...(roundOff ? [['Round off', amount(String(roundOff))]] : []),
     ['Total Invoice Value', `${invoice.currency} ${amount(invoice.total)}`],
     ['Payments received (net)', amount(invoice.paid)],
     ['Balance due', `${invoice.currency} ${amount(invoice.balance)}`],

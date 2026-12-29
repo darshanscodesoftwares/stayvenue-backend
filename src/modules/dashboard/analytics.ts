@@ -31,7 +31,8 @@ shares AS (
 ),
 revenue AS (
   SELECT invoice_date,sum(amount) AS invoiced,sum(amount) FILTER(WHERE kind='lodging') AS lodging,
-    sum(amount) FILTER(WHERE kind='venue') AS venue,sum(amount) FILTER(WHERE kind='service') AS services
+    sum(amount) FILTER(WHERE kind='venue') AS venue,sum(amount) FILTER(WHERE kind='service') AS services,
+    sum(amount) FILTER(WHERE kind='rent') AS rent
   FROM (
     SELECT invoice_date,kind,CASE WHEN raw_amount=0 THEN CASE WHEN position=1 THEN total ELSE 0 END
       ELSE round(total*running_amount/raw_amount,2)-round(total*(running_amount-amount)/raw_amount,2) END AS amount
@@ -51,14 +52,14 @@ spending AS (
 ),
 daily AS (
   SELECT d.day::text AS day,coalesce(r.invoiced,0) AS invoiced,coalesce(r.lodging,0) AS lodging,
-    coalesce(r.venue,0) AS venue,coalesce(r.services,0) AS services,coalesce(c.collected,0) AS collected,
+    coalesce(r.venue,0) AS venue,coalesce(r.services,0) AS services,coalesce(r.rent,0) AS rent,coalesce(c.collected,0) AS collected,
     coalesce(c.refunded,0) AS refunded,coalesce(e.expenses,0) AS expenses,
     coalesce(c.collected,0)-coalesce(c.refunded,0)-coalesce(e.expenses,0) AS cash_net
   FROM days d LEFT JOIN revenue r ON r.invoice_date=d.day LEFT JOIN cash c ON c.day=d.day
     LEFT JOIN spending e ON e.expense_date=d.day
 )
 SELECT coalesce(jsonb_agg(to_jsonb(daily) ORDER BY day),'[]') AS daily,
-  jsonb_build_object('invoiced',sum(invoiced),'lodging',sum(lodging),'venue',sum(venue),'services',sum(services),
+  jsonb_build_object('invoiced',sum(invoiced),'lodging',sum(lodging),'venue',sum(venue),'services',sum(services),'rent',sum(rent),
     'collected',sum(collected),'refunded',sum(refunded),'expenses',sum(expenses),'cash_net',sum(cash_net)) AS totals
 FROM daily`;
 
@@ -195,8 +196,8 @@ analyticsRouter.get('/reports', async (req, res) => {
     detail[filter.report] ??
     (filter.report === 'monthly'
       ? `SELECT left(day,7) AS day,sum(invoiced) AS invoiced,sum(lodging) AS lodging,sum(venue) AS venue,
-      sum(services) AS services,sum(collected) AS collected,sum(refunded) AS refunded,sum(expenses) AS expenses,sum(cash_net) AS cash_net
-      FROM jsonb_to_recordset($1::jsonb) AS r(day text,invoiced numeric,lodging numeric,venue numeric,services numeric,collected numeric,refunded numeric,expenses numeric,cash_net numeric)
+      sum(services) AS services,sum(rent) AS rent,sum(collected) AS collected,sum(refunded) AS refunded,sum(expenses) AS expenses,sum(cash_net) AS cash_net
+      FROM jsonb_to_recordset($1::jsonb) AS r(day text,invoiced numeric,lodging numeric,venue numeric,services numeric,rent numeric,collected numeric,refunded numeric,expenses numeric,cash_net numeric)
       GROUP BY left(day,7)`
       : null);
   const reportValues = detail[filter.report]
