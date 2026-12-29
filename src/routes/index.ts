@@ -11,6 +11,7 @@ import { paymentRouter } from '../modules/payments/payments.js';
 import { catalogRouter } from '../modules/rooms/catalog.js';
 import { analyticsRouter } from '../modules/dashboard/analytics.js';
 import { rentalRouter } from '../modules/rentals/rentals.js';
+import { deletionRouter } from '../modules/deletion/deletion.js';
 import { offlineRouter } from '../modules/offline/snapshot.js';
 
 import { Router } from 'express';
@@ -27,6 +28,7 @@ apiV1.get('/health', (_req, res) => {
 apiV1.use(checkOrigin);
 apiV1.use('/auth', authRouter);
 apiV1.use(authenticate);
+apiV1.use(deletionRouter);
 apiV1.use('/staff', staffRouter);
 apiV1.use('/settings', settingsRouter);
 apiV1.use('/bookings', bookingRouter);
