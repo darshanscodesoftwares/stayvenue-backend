@@ -69,12 +69,14 @@ settingsRouter.get('/', async (_req, res) =>
 const cancellationValue = z.number().int().min(0).max(100);
 const cancellationRules = z.object({
   graceHours: cancellationValue,
+  graceFee: cancellationValue.default(0),
   beforeArrival: cancellationValue,
   lateHours: cancellationValue,
   lateFee: cancellationValue,
   afterArrival: cancellationValue,
   noShowHours: cancellationValue,
   noShowFee: cancellationValue,
+  propertyFee: cancellationValue.default(0),
 });
 
 settingsRouter.patch('/cancellation-policy', adminOnly, async (req, res) => {

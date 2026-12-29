@@ -1,11 +1,13 @@
 export const cancellationDefaults = {
   graceHours: 2,
+  graceFee: 0,
   beforeArrival: 10,
   lateHours: 24,
   lateFee: 20,
   afterArrival: 25,
   noShowHours: 6,
   noShowFee: 25,
+  propertyFee: 0,
 };
 
 export type CancellationPolicy = typeof cancellationDefaults;
@@ -81,13 +83,13 @@ export function cancellationPreview(
     sinceBooking >= 0 && sinceBooking <= policy.graceHours && untilArrival > 0;
   const rate =
     cause === 'property'
-      ? 0
+      ? policy.propertyFee
       : earlyCheckout
         ? policy.afterArrival
         : cause === 'no-show'
           ? policy.noShowFee
           : inGrace
-            ? 0
+            ? policy.graceFee
             : untilArrival <= policy.lateHours
               ? policy.lateFee
               : policy.beforeArrival;
