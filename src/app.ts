@@ -19,7 +19,8 @@ app.use(
   '/api/v1',
   rateLimit({
     windowMs: 60_000,
-    limit: 120,
+    // Signed-in devices also save records for offline use after a refresh.
+    limit: (req) => (rateLimitKey(req).startsWith('session:') ? 400 : 120),
     keyGenerator: rateLimitKey,
     standardHeaders: 'draft-8',
     legacyHeaders: false,
