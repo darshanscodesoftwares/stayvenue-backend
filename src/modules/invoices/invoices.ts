@@ -1,3 +1,4 @@
+import { gstBreakdown } from '../billing/gst.js';
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
@@ -101,6 +102,7 @@ async function invoiceDetail(client: Db, invoiceId: string) {
   const business = business_snapshot ?? (await snapshotSettings(client));
   return {
     ...publicHead,
+    gst_breakdown: await gstBreakdown(client, invoiceId, 'invoice'),
     items: lines.rows,
     payments: payments.rows,
     customer,
@@ -224,6 +226,15 @@ invoiceRouter.post('/from-booking', async (req, res) => {
         booking.tax_rate,
         booking.currency,
       ],
+    );
+    await client.query(
+      'DELETE FROM gst_profiles WHERE record_id=$1 AND NOT EXISTS(SELECT 1 FROM gst_profiles WHERE record_id=$2)',
+      [invoice.id, booking_id],
+    );
+    // The invoice keeps the rate the booking was quoted at.
+    await client.query(
+      'UPDATE gst_profiles SET gst_rate=booking.gst_rate FROM gst_profiles booking WHERE gst_profiles.record_id=$1 AND booking.record_id=$2',
+      [invoice.id, booking_id],
     );
     await client.query(
       `INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position)

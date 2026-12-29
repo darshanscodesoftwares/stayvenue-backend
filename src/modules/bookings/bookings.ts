@@ -1,3 +1,4 @@
+import { gstBreakdown } from '../billing/gst.js';
 import {
   cancellationLocalTime,
   cancellationPolicy,
@@ -127,7 +128,14 @@ export async function bookingDetail(runner: Db, bookingId: string) {
       FROM payment_balances p WHERE p.booking_id=$1 ORDER BY p.received_at DESC`,
     [bookingId],
   );
-  return { ...booking, items: items.rows, payments: payments.rows };
+  return {
+    ...booking,
+    gst_breakdown: booking.cancellation
+      ? undefined
+      : await gstBreakdown(runner, bookingId, 'booking'),
+    items: items.rows,
+    payments: payments.rows,
+  };
 }
 
 async function saveItems(
@@ -567,6 +575,10 @@ bookingRouter.post('/:id/status', async (req, res) => {
             'UPDATE invoices SET package_price=NULL,discount_value=0,tax_rate=0 WHERE id=$1',
             [draft.id],
           );
+          // Cancellation charges come from a GST-inclusive total: add no GST again.
+          await client.query('DELETE FROM gst_profiles WHERE record_id=$1', [
+            draft.id,
+          ]);
         }
       }
     }

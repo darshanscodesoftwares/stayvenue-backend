@@ -123,7 +123,7 @@ export function printInvoice(
       ? 'Cancelled invoice'
       : invoice.status === 'draft'
         ? 'Draft invoice'
-        : Number(invoice.tax_rate) > 0
+        : Number(invoice.tax) > 0
           ? 'Tax invoice'
           : 'Invoice';
 
@@ -309,12 +309,21 @@ export function printInvoice(
     ...(Number(invoice.discount)
       ? [['Discount', '- ' + amount(invoice.discount)]]
       : []),
-    ...(Number(invoice.tax_rate)
-      ? [
-          ['Taxable amount', amount(invoice.taxable)],
-          ['Tax (' + Number(invoice.tax_rate) + '%)', amount(invoice.tax)],
-        ]
-      : []),
+    ...(invoice.gst_breakdown
+      ? invoice.gst_breakdown.flatMap((row) => [
+          [
+            'Taxable value (GST ' + row.rate + '%)',
+            amount(String(row.taxable)),
+          ],
+          ['CGST (' + row.rate / 2 + '%)', amount(String(row.cgst))],
+          ['SGST (' + row.rate / 2 + '%)', amount(String(row.sgst))],
+        ])
+      : Number(invoice.tax_rate)
+        ? [
+            ['Taxable amount', amount(invoice.taxable)],
+            ['Tax (' + Number(invoice.tax_rate) + '%)', amount(invoice.tax)],
+          ]
+        : []),
     ['Total Invoice Value', `${invoice.currency} ${amount(invoice.total)}`],
     ['Payments received (net)', amount(invoice.paid)],
     ['Balance due', `${invoice.currency} ${amount(invoice.balance)}`],
