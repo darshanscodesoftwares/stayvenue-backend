@@ -145,6 +145,11 @@ for (const method of ['post', 'put'] as const) {
                 VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
               [...values, shopId],
             );
+        // Anyone renting a shop is listed as a tenant.
+        await client.query(
+          "UPDATE customers SET kind='tenant' WHERE id=$1 AND kind<>'tenant'",
+          [input.customer_id],
+        );
         await audit(
           client,
           account(res).id,

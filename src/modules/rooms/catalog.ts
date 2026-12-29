@@ -31,6 +31,7 @@ const gstin = z
     'Enter a 15-character GSTIN, or leave it empty',
   )
   .default('');
+const customerKind = z.enum(['customer', 'tenant']);
 const base = {
   name,
   description: text,
@@ -51,6 +52,8 @@ const definitions = {
       address: text,
       identity_reference: z.string().trim().max(80).default(''),
       gstin,
+      // Left as it is when an older version of the website does not send it.
+      kind: customerKind.optional(),
       notes: text,
     }),
     restricted: false,
@@ -188,12 +191,20 @@ for (const [route, config] of Object.entries(definitions)) {
       .extend({ from: date.optional(), to: date.optional() })
       .parse(req.query);
     const expenses = route === 'expenses';
+    const kind =
+      route === 'customers'
+        ? customerKind.optional().parse(req.query.kind)
+        : undefined;
     const bounds = expenses
       ? ' AND ($2::date IS NULL OR c.expense_date >= $2) AND ($3::date IS NULL OR c.expense_date <= $3)'
-      : '';
+      : kind
+        ? ' AND c.kind=$2'
+        : '';
     const values = expenses
       ? [filter.q, filter.from ?? null, filter.to ?? null]
-      : [filter.q];
+      : kind
+        ? [filter.q, kind]
+        : [filter.q];
     const result = await paginate(
       `SELECT ${config.select} FROM ${config.table} c ${config.join}
       WHERE (${config.search}) ILIKE '%' || $1 || '%' ${bounds}`,
@@ -239,6 +250,23 @@ for (const [route, config] of Object.entries(definitions)) {
           if (route === 'customers' && !updating) {
             const chosen = id.optional().parse(req.body.id);
             if (chosen) Object.assign(data, { id: chosen });
+          }
+          if (
+            route === 'customers' &&
+            updating &&
+            'kind' in payload &&
+            payload.kind === 'customer'
+          ) {
+            const rented = await client.query(
+              'SELECT 1 FROM shop_leases WHERE customer_id=$1 LIMIT 1',
+              [recordId],
+            );
+            if (rented.rowCount)
+              throw new ApiError(
+                409,
+                'TENANT_HAS_RENTAL',
+                'This tenant has a shop rental, so they must stay a tenant.',
+              );
           }
           if (route === 'rooms' && !statusOnly) {
             const room = definitions.rooms.schema.parse(payload);
