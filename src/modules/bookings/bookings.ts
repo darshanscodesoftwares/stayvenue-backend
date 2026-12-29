@@ -23,6 +23,7 @@ import {
   text,
 } from '../../utils/http.js';
 import { account } from '../auth/auth.js';
+import { onceTransaction } from '../../database/idempotency.js';
 import {
   paymentStatuses,
   pricing,
@@ -377,97 +378,125 @@ for (const method of ['post', 'put'] as const) {
   bookingRouter[method](updating ? '/:id' : '/', async (req, res) => {
     const input = bookingSchema.parse(req.body);
     const recordId = updating ? paramId(req) : null;
-    const result = await transaction(async (client) => {
-      const settings = await one<Settings>(client, settingsSql);
-      const values = [
-        input.customer_id,
-        input.status,
-        input.guests,
-        input.event_name,
-        input.event_type,
-        input.notes,
-        input.package_price,
-        input.discount_type,
-        input.discount_value,
-        input.tax_rate ?? settings.tax_rate,
-        input.items.some((item) => item.kind === 'lodging') &&
-        input.items.some((item) => item.kind === 'venue')
-          ? (input.lodging_guests ?? null)
-          : null,
-      ];
-      if (recordId) {
-        const prior = await one<{ status: Status; customer_id: string }>(
-          client,
-          'SELECT status,customer_id FROM bookings WHERE id=$1 FOR UPDATE',
-          [recordId],
-        );
-        const dependency = await one<{ invoiced: boolean; paid: boolean }>(
-          client,
-          `SELECT
+    // Sync details: a device-chosen ID for new bookings, and the version edited.
+    const sync = z
+      .object({
+        id: id.optional(),
+        base_updated_at: z.iso.datetime({ offset: true }).optional(),
+      })
+      .parse(req.body);
+    const result = await onceTransaction(
+      req,
+      account(res).id,
+      async (client) => {
+        const settings = await one<Settings>(client, settingsSql);
+        const values = [
+          input.customer_id,
+          input.status,
+          input.guests,
+          input.event_name,
+          input.event_type,
+          input.notes,
+          input.package_price,
+          input.discount_type,
+          input.discount_value,
+          input.tax_rate ?? settings.tax_rate,
+          input.items.some((item) => item.kind === 'lodging') &&
+          input.items.some((item) => item.kind === 'venue')
+            ? (input.lodging_guests ?? null)
+            : null,
+        ];
+        if (recordId) {
+          const prior = await one<{
+            status: Status;
+            customer_id: string;
+            unchanged: boolean;
+          }>(
+            client,
+            `SELECT status,customer_id,
+          ($2::timestamptz IS NULL OR date_trunc('milliseconds',updated_at)=$2) AS unchanged
+          FROM bookings WHERE id=$1 FOR UPDATE`,
+            [recordId, sync.base_updated_at ?? null],
+          );
+          if (!prior.unchanged)
+            throw new ApiError(
+              409,
+              'BOOKING_CHANGED',
+              'Someone else changed this booking. Open the latest version and make your change again.',
+            );
+          const dependency = await one<{ invoiced: boolean; paid: boolean }>(
+            client,
+            `SELECT
           EXISTS(SELECT 1 FROM invoices WHERE booking_id=$1 AND status <> 'cancelled') AS invoiced,
           EXISTS(SELECT 1 FROM payments WHERE booking_id=$1) AS paid`,
-          [recordId],
-        );
-        if (
-          !['pending', 'confirmed'].includes(prior.status) ||
-          dependency.invoiced
-        ) {
-          throw new ApiError(
-            409,
-            'BOOKING_LOCKED',
-            'Only pending or confirmed bookings without an invoice can be edited.',
+            [recordId],
           );
-        }
-        if (dependency.paid && prior.customer_id !== input.customer_id)
-          throw new ApiError(
-            409,
-            'BOOKING_LOCKED',
-            'The customer cannot change once payments have been recorded.',
-          );
-        if (prior.status === 'confirmed' && input.status !== 'confirmed')
-          throw new ApiError(
-            409,
-            'STATUS_CHANGE',
-            'A confirmed reservation cannot return to pending.',
-          );
-        await client.query(
-          `UPDATE bookings SET customer_id=$1,status=$2,guests=$3,event_name=$4,event_type=$5,notes=$6,
+          if (
+            !['pending', 'confirmed'].includes(prior.status) ||
+            dependency.invoiced
+          ) {
+            throw new ApiError(
+              409,
+              'BOOKING_LOCKED',
+              'Only pending or confirmed bookings without an invoice can be edited.',
+            );
+          }
+          if (dependency.paid && prior.customer_id !== input.customer_id)
+            throw new ApiError(
+              409,
+              'BOOKING_LOCKED',
+              'The customer cannot change once payments have been recorded.',
+            );
+          if (prior.status === 'confirmed' && input.status !== 'confirmed')
+            throw new ApiError(
+              409,
+              'STATUS_CHANGE',
+              'A confirmed reservation cannot return to pending.',
+            );
+          await client.query(
+            `UPDATE bookings SET customer_id=$1,status=$2,guests=$3,event_name=$4,event_type=$5,notes=$6,
           package_price=$7,discount_type=$8,discount_value=$9,tax_rate=$10,lodging_guests=$11,updated_at=now() WHERE id=$12`,
-          [...values, recordId],
-        );
-        await client.query('DELETE FROM booking_items WHERE booking_id=$1', [
-          recordId,
-        ]);
-      }
-      const itemId =
-        recordId ??
-        (
-          await one<{ id: string }>(
+            [...values, recordId],
+          );
+          await client.query('DELETE FROM booking_items WHERE booking_id=$1', [
+            recordId,
+          ]);
+        }
+        const itemId =
+          recordId ??
+          (
+            await one<{ id: string }>(
+              client,
+              `INSERT INTO bookings
+        (customer_id,status,guests,event_name,event_type,notes,package_price,discount_type,discount_value,tax_rate,lodging_guests,reference,currency,id)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 || '-' || nextval('booking_number'),$13,coalesce($14::uuid,gen_random_uuid())) RETURNING id`,
+              [
+                ...values,
+                settings.booking_prefix,
+                settings.currency,
+                sync.id ?? null,
+              ],
+            )
+          ).id;
+        await saveItems(client, itemId, input, settings);
+        validatePricing(
+          input,
+          await one<Summary>(
             client,
-            `INSERT INTO bookings
-        (customer_id,status,guests,event_name,event_type,notes,package_price,discount_type,discount_value,tax_rate,lodging_guests,reference,currency)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 || '-' || nextval('booking_number'),$13) RETURNING id`,
-            [...values, settings.booking_prefix, settings.currency],
-          )
-        ).id;
-      await saveItems(client, itemId, input, settings);
-      validatePricing(
-        input,
-        await one<Summary>(
+            'SELECT subtotal,priced_subtotal,total,paid FROM booking_summary WHERE id=$1',
+            [itemId],
+          ),
+        );
+        await audit(
           client,
-          'SELECT subtotal,priced_subtotal,total,paid FROM booking_summary WHERE id=$1',
-          [itemId],
-        ),
-      );
-      await audit(
-        client,
-        account(res).id,
-        updating ? 'updated' : 'created',
-        'booking',
-        itemId,
-      );
-      return bookingDetail(client, itemId);
-    });
+          account(res).id,
+          updating ? 'updated' : 'created',
+          'booking',
+          itemId,
+        );
+        return bookingDetail(client, itemId);
+      },
+    );
     send(res, result, updating ? 200 : 201);
   });
 }

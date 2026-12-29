@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { QueryResultRow } from 'pg';
-import { audit, db, one, paginate, transaction } from '../../database/query.js';
+import { audit, db, one, paginate } from '../../database/query.js';
 import {
   ApiError,
   date,
@@ -18,6 +18,7 @@ import {
   text,
 } from '../../utils/http.js';
 import { account, adminOnly } from '../auth/auth.js';
+import { onceTransaction } from '../../database/idempotency.js';
 
 const capacity = z.coerce.number().int().min(1).max(100000);
 const price = { default_price: money };
@@ -197,7 +198,7 @@ for (const [route, config] of Object.entries(definitions)) {
               .strict()
               .parse(req.body)
           : config.schema.parse(req.body);
-        const result = await transaction(async (client) => {
+        const result = await onceTransaction(req, actor.id, async (client) => {
           const currency =
             route === 'expenses' && !updating
               ? (
@@ -208,6 +209,11 @@ for (const [route, config] of Object.entries(definitions)) {
                 ).currency
               : null;
           const data = currency ? { ...payload, currency } : { ...payload };
+          // A customer added offline already has its ID on the device.
+          if (route === 'customers' && !updating) {
+            const chosen = id.optional().parse(req.body.id);
+            if (chosen) Object.assign(data, { id: chosen });
+          }
           if (route === 'rooms' && !statusOnly) {
             const room = definitions.rooms.schema.parse(payload);
             if (room.category_name) {
