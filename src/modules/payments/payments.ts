@@ -27,6 +27,8 @@ const inputSchema = z.object({
   method: paymentMethod,
   reference: text,
   notes: text,
+  // When the money was collected, if it was recorded offline.
+  received_at: z.iso.datetime({ offset: true }).optional(),
 });
 
 type Target = {
@@ -216,8 +218,8 @@ paymentRouter.post('/', async (req, res) => {
     const record = await one<PaymentRecord>(
       client,
       `INSERT INTO payments
-      (request_id,booking_id,invoice_id,kind,method,amount,currency,reference,notes,created_by)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`,
+      (request_id,booking_id,invoice_id,kind,method,amount,currency,reference,notes,created_by,received_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(coalesce($11::timestamptz,now()),now())) RETURNING *`,
       [
         input.request_id,
         target.booking,
@@ -229,6 +231,7 @@ paymentRouter.post('/', async (req, res) => {
         input.reference,
         input.notes,
         actor.id,
+        input.received_at ?? null,
       ],
     );
     await audit(client, actor.id, 'recorded', 'payment', record.id, {

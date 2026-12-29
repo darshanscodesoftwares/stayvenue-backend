@@ -25,10 +25,11 @@ offlineRouter.get('/snapshot', async (_req, res) => {
   const customers = await db().query(
     'SELECT id,name,mobile,email,address,notes FROM customers ORDER BY updated_at DESC LIMIT 2000',
   );
-  // The nearest editable bookings, so they can be changed offline.
+  // Current guests and the nearest bookings, so they can be changed offline.
   const upcoming = await db().query<{ id: string }>(
-    `SELECT id FROM booking_summary WHERE status IN ('pending','confirmed')
-     AND ends_at > now() - interval '1 day' ORDER BY starts_at LIMIT 100`,
+    `SELECT id FROM booking_summary WHERE status='in_progress'
+     OR (status IN ('pending','confirmed') AND ends_at > now() - interval '1 day')
+     ORDER BY starts_at LIMIT 100`,
   );
   const bookings = [];
   for (const { id } of upcoming.rows)

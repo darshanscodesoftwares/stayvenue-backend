@@ -7,7 +7,7 @@ import {
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
-import { audit, db, one, paginate, transaction } from '../../database/query.js';
+import { audit, db, one, paginate } from '../../database/query.js';
 import {
   ApiError,
   dateQuery,
@@ -125,7 +125,8 @@ export async function bookingDetail(runner: Db, bookingId: string) {
     [bookingId],
   );
   const payments = await runner.query(
-    `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency,refundable_payment(p.id) AS refundable_amount
+    `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency,refundable_payment(p.id) AS refundable_amount,
+      (SELECT request_id FROM payments WHERE id=p.id) AS request_id
       FROM payment_balances p WHERE p.booking_id=$1 ORDER BY p.received_at DESC`,
     [bookingId],
   );
@@ -524,10 +525,10 @@ bookingRouter.post('/:id/status', async (req, res) => {
       'REASON_REQUIRED',
       'Enter a reason for cancellation.',
     );
-  const data = await transaction(async (client) => {
-    const booking = await one<{ status: Status }>(
+  const data = await onceTransaction(req, account(res).id, async (client) => {
+    const booking = await one<{ status: Status; updated_at: Date }>(
       client,
-      'SELECT status FROM bookings WHERE id=$1 FOR UPDATE',
+      'SELECT status,updated_at FROM bookings WHERE id=$1 FOR UPDATE',
       [bookingId],
     );
     if (!transitions[booking.status].includes(input.status))
@@ -623,7 +624,11 @@ bookingRouter.post('/:id/status', async (req, res) => {
       bookingId,
       input,
     );
-    return bookingDetail(client, bookingId);
+    return {
+      ...(await bookingDetail(client, bookingId)),
+      // Lets a device tell whether its later edits still build on this version.
+      replaced_version: booking.updated_at,
+    };
   });
   send(res, data);
 });
