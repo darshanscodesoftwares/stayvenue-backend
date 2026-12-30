@@ -175,16 +175,19 @@ invoiceRouter.get('/', async (req, res) => {
       status: invoiceStatus.optional(),
       payment_status: paymentStatuses.optional(),
       customer_id: id.optional(),
+      type: z.enum(['booking', 'rental']).optional(),
     })
     .parse(req.query);
   send(
     res,
     await paginate(
       `SELECT id,number,booking_reference,booking_id,customer_name,status,invoice_date::text AS invoice_day,
-    created_at,payment_status,total,paid,balance,currency FROM invoice_summary
-    WHERE (coalesce(number,'Draft') || ' ' || customer_name || ' ' || coalesce(booking_reference,'')) ILIKE '%' || $1 || '%'
+    created_at,payment_status,total,paid,balance,currency,rental.shop,to_char(rental.month,'YYYY-MM') AS rental_month
+    FROM invoice_summary LEFT JOIN rental_invoices rental ON rental.invoice_id=invoice_summary.id
+    WHERE (coalesce(number,'Draft') || ' ' || customer_name || ' ' || coalesce(booking_reference,'') || ' ' || coalesce(rental.shop,'')) ILIKE '%' || $1 || '%'
       AND ($2::text IS NULL OR status=$2) AND ($3::text IS NULL OR payment_status=$3) AND ($4::uuid IS NULL OR customer_id=$4)
-      AND ($5::date IS NULL OR invoice_date >= $5) AND ($6::date IS NULL OR invoice_date <= $6)`,
+      AND ($5::date IS NULL OR invoice_date >= $5) AND ($6::date IS NULL OR invoice_date <= $6)
+      AND ($7::text IS NULL OR (rental.invoice_id IS NOT NULL)=($7='rental'))`,
       [
         filters.q,
         filters.status ?? null,
@@ -192,6 +195,7 @@ invoiceRouter.get('/', async (req, res) => {
         filters.customer_id ?? null,
         filters.from ?? null,
         filters.to ?? null,
+        filters.type ?? null,
       ],
       filters.page,
       filters.limit,
@@ -369,10 +373,17 @@ invoiceRouter.post('/:id/issue', async (req, res) => {
       InvoiceHead & { discount_type: string; discount_value: string }
     >(client, 'SELECT * FROM invoice_summary WHERE id=$1', [invoiceId]);
     validatePricing(totals, totals);
+    const rental = await client.query(
+      'SELECT 1 FROM rental_invoices WHERE invoice_id=$1',
+      [invoiceId],
+    );
+    const [series, prefix] = rental.rowCount
+      ? ['rental_invoice_number', business.rental_invoice_prefix]
+      : ['invoice_number', business.invoice_prefix];
     await client.query(
-      `UPDATE invoices SET status='issued',number=$2 || '-' || nextval('invoice_number'),
+      `UPDATE invoices SET status='issued',number=$2 || '-' || nextval($5::regclass),
       issued_at=now(),updated_at=now(),customer_snapshot=$3,business_snapshot=$4 WHERE id=$1`,
-      [invoiceId, business.invoice_prefix, customer, business],
+      [invoiceId, prefix, customer, business, series],
     );
     await audit(client, account(res).id, 'issued', 'invoice', invoiceId);
     return invoiceDetail(client, invoiceId);

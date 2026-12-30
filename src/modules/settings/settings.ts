@@ -42,6 +42,8 @@ const schema = z.object({
     .regex(/^[A-Z]{3}$/),
   timezone: z.string().trim().min(1).max(100),
   invoice_prefix: prefix,
+  // Left as it is when an older version of the website does not send it.
+  rental_invoice_prefix: prefix.optional(),
   booking_prefix: prefix,
   tax_rate: percent,
   check_in: time,
@@ -57,7 +59,7 @@ const schema = z.object({
 
 export type Settings = z.output<typeof schema> & { today: string };
 
-export const settingsSql = `SELECT name,logo,address,phone,email,gstin,bank_details,currency,timezone,invoice_prefix,
+export const settingsSql = `SELECT name,logo,address,phone,email,gstin,bank_details,currency,timezone,invoice_prefix,rental_invoice_prefix,
   booking_prefix,tax_rate,to_char(check_in,'HH24:MI') AS check_in,to_char(check_out,'HH24:MI') AS check_out,
   payment_methods,invoice_footer,cancellation_policy,(now() AT TIME ZONE timezone)::date::text AS today
   FROM business_settings WHERE id`;
@@ -118,7 +120,14 @@ settingsRouter.put('/', adminOnly, async (req, res) => {
       keys.map((key) => input[key]),
     );
     await audit(client, account(res).id, 'updated', 'settings', null);
-    return one<Settings>(client, settingsSql);
+    const saved = await one<Settings>(client, settingsSql);
+    if (saved.invoice_prefix === saved.rental_invoice_prefix)
+      throw new ApiError(
+        422,
+        'SAME_PREFIX',
+        'Booking and rental invoices need different number prefixes.',
+      );
+    return saved;
   });
   send(res, result);
 });
