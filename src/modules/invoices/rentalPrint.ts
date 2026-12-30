@@ -207,8 +207,80 @@ export function printRentalInvoice(
     if (room(height(item.description, columns[0] - pad * 2) + 12)) header();
     row([item.description, item.hsn, amount(item.amount)]);
   }
+  /** Each payment, when it was made and what was left after it. */
+  function paymentHistory() {
+    const payments = [...invoice.payments].reverse();
+    if (!payments.length) return;
+    const widths = [80, 80, width - 80 - 80 - 90 - 130, 90, 130] as const;
+    const cells = (values: string[], strong = false, filled = false) => {
+      const h =
+        Math.max(
+          ...values.map((value, index) =>
+            height(value, widths[index]! - pad * 2, strong),
+          ),
+        ) + 6;
+      let x = margin;
+      values.forEach((value, index) => {
+        const w = widths[index]!;
+        pdf.lineWidth(0.6).rect(x, y, w, h);
+        if (filled) pdf.fillAndStroke(shade, line);
+        else pdf.strokeColor(line).stroke();
+        write(value, x + pad, y + 4.5, w - pad * 2, {
+          strong,
+          align: index > 2 ? 'right' : 'left',
+        });
+        x += w;
+      });
+      y += h;
+    };
+    const heading = () =>
+      cells(
+        ['Paid on', 'Receipt', 'Method', 'Paid', 'Balance left'],
+        true,
+        true,
+      );
+    const date = new Intl.DateTimeFormat('en-GB', {
+      timeZone: business.timezone,
+      day: '2-digit',
+      month: '2-digit',
+      year: 'numeric',
+    });
+    let left = Math.round(Number(invoice.total) * 100);
+    let refunded = 0;
+    const balance = () => amount(String(Math.max(left, 0) / 100));
+    room(54);
+    heading();
+    for (const payment of payments) {
+      left -= Math.round(Number(payment.amount) * 100);
+      refunded += Math.round(Number(payment.refunded) * 100);
+      if (room(20)) heading();
+      cells([
+        date.format(payment.received_at).replaceAll('/', '.'),
+        payment.receipt_number,
+        payment.method === 'upi'
+          ? 'UPI'
+          : payment.method
+              .replaceAll('_', ' ')
+              .replace(/^./, (first) => first.toUpperCase()),
+        amount(payment.amount),
+        balance(),
+      ]);
+    }
+    if (refunded) {
+      left += refunded;
+      if (room(20)) heading();
+      cells([
+        'Refunded',
+        '',
+        '',
+        '- ' + amount(String(refunded / 100)),
+        balance(),
+      ]);
+    }
+    if (room(20)) heading();
+    row(['Balance due', '', amount(invoice.balance)], { strong: true });
+  }
   const discount = Number(invoice.discount);
-  const paid = Number(invoice.paid);
   const roundOff =
     Math.round(
       (Number(invoice.total) - Number(invoice.taxable) - Number(invoice.tax)) *
@@ -230,16 +302,11 @@ export function printRentalInvoice(
     // Left empty to fill in by hand; the app does not record TDS.
     ['Less TDS deduction', '@', ''],
     ['Net Amount receivable', '', amount(invoice.total), true],
-    ...(paid
-      ? ([
-          ['Payments received', '', amount(invoice.paid)],
-          ['Balance due', '', amount(invoice.balance), true],
-        ] as [string, string, string, boolean?][])
-      : []),
   ].map((entry) => [...entry] as [string, string, string, boolean?]);
   room(totals.length * 18.5);
   for (const [caption, note, value, strong] of totals)
     row([caption, note, value], { strong });
+  paymentHistory();
   const words = `(In words: ${moneyWords(invoice.total, invoice.currency)})`;
   room(height(words, width - pad * 2, true) + 14);
   y = write(words, margin + pad, y + 7, width - pad * 2, { strong: true }) + 6;
@@ -270,7 +337,7 @@ export function printRentalInvoice(
     write(caption, x, y, captionWidth);
     write(':', x + captionWidth, y, 10);
     write(value, x + captionWidth + 15, y, valueWidth, { strong: true });
-    y += h + 3;
+    y += h + 2;
   }
 
   if (business.invoice_footer) {
@@ -281,9 +348,12 @@ export function printRentalInvoice(
       }) + 4;
   }
   // Space above "Authorised Signatory" for the signature and stamp
-  room(100);
-  y = Math.max(y + 12, Math.min(bottom - 95, y + 40));
+  room(66);
+  y = Math.max(y + 8, Math.min(bottom - 95, y + 40));
+  const signature = Math.min(66, bottom - y - 16);
   write('For ' + business.name, margin + pad, y, half, { strong: true });
-  write('Authorised Signatory', margin + pad, y + 66, half, { strong: true });
+  write('Authorised Signatory', margin + pad, y + signature, half, {
+    strong: true,
+  });
   pdf.end();
 }

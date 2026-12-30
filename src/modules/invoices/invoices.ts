@@ -98,7 +98,13 @@ async function invoiceDetail(client: Db, invoiceId: string) {
     'SELECT *,round(quantity*unit_price,2) AS amount FROM invoice_items WHERE invoice_id=$1 ORDER BY position',
     [invoiceId],
   );
-  const payments = await client.query(
+  const payments = await client.query<{
+    receipt_number: string;
+    method: string;
+    amount: string;
+    refunded: string;
+    received_at: Date;
+  }>(
     `SELECT id,receipt_number,method,amount,net,refunded,reference,notes,received_at,currency,refundable_payment(id) AS refundable_amount FROM payment_balances
       WHERE kind='payment' AND (invoice_id=$1 OR booking_id=$2) ORDER BY received_at DESC`,
     [invoiceId, head.booking_id],
