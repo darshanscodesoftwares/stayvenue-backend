@@ -24,6 +24,7 @@ import {
 } from '../billing/validation.js';
 import { settingsSql, type Settings } from '../settings/settings.js';
 import { printInvoice } from './print.js';
+import { printRentalInvoice } from './rentalPrint.js';
 
 const invoiceStatus = z.enum(['draft', 'issued', 'cancelled']);
 const invoiceLine = z.object({
@@ -430,7 +431,8 @@ invoiceRouter.post('/:id/cancel', adminOnly, async (req, res) => {
 invoiceRouter.get('/:id/pdf', async (req, res) => {
   const invoice = await invoiceDetail(db(), paramId(req));
   const currentBusiness = await snapshotSettings(db());
-  printInvoice(
+  const print = invoice.rental ? printRentalInvoice : printInvoice;
+  print(
     res,
     {
       ...invoice,

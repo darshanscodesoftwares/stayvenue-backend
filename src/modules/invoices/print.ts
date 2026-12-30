@@ -72,7 +72,7 @@ function numberWords(value: bigint, indian: boolean): string {
   }
   return parts.join(' ') || 'zero';
 }
-function moneyWords(amount: string, currency: string) {
+export function moneyWords(amount: string, currency: string) {
   const [whole = '0', sub = '00'] = amount.split('.');
   const subunit = Number((sub + '00').slice(0, 2));
   const major = numberWords(BigInt(whole), currency === 'INR');
@@ -80,15 +80,15 @@ function moneyWords(amount: string, currency: string) {
     ? `Rupees ${major}${subunit ? ' and ' + smallWords(subunit) + ' paise' : ''} only`
     : `${currency} ${major}${subunit ? ' and ' + smallWords(subunit) + ' hundredths' : ''} only`;
 }
-const amount = (value: string) =>
+export const amount = (value: string) =>
   Number(value).toLocaleString('en-IN', {
     minimumFractionDigits: 2,
     maximumFractionDigits: 2,
   });
-const margin = 34;
+export const margin = 34;
 const border = '#52605b';
 
-function makePdf(res: Response, identifier: string, inline: boolean) {
+export function makePdf(res: Response, identifier: string, inline: boolean) {
   res.set({
     'Content-Type': 'application/pdf',
     'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${identifier}.pdf"`,
