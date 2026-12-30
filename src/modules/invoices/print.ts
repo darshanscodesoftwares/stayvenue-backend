@@ -91,7 +91,7 @@ const border = '#52605b';
 export function makePdf(res: Response, identifier: string, inline: boolean) {
   res.set({
     'Content-Type': 'application/pdf',
-    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${identifier}.pdf"`,
+    'Content-Disposition': `${inline ? 'inline' : 'attachment'}; filename="${identifier.replaceAll('/', '-')}.pdf"`,
     'Cache-Control': 'private, no-store',
   });
   const pdf = new PDFDocument({
