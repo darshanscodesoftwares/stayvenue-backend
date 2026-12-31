@@ -81,6 +81,44 @@ rentalRouter.get('/', async (req, res) => {
   send(res, { month: chosen, currency: settings.currency, items: rows });
 });
 
+/** One shop with everyone who rents or rented it, and all its bills. */
+rentalRouter.get('/shops/:id', async (req, res) => {
+  const shopId = paramId(req);
+  const [settings, shop, rentals, bills] = await Promise.all([
+    one<Settings>(db(), settingsSql),
+    one(
+      db(),
+      `SELECT id,number,business_type,area,default_price::text,notes,active,updated_at
+        FROM shops WHERE id=$1`,
+      [shopId],
+    ),
+    db().query(
+      `SELECT lease.id,lease.customer_id,customer.name AS tenant,customer.mobile,customer.email,
+        customer.gstin,customer.address,lease.monthly_rent::text,lease.monthly_maintenance::text,
+        lease.security_deposit::text,lease.starts_on::text,lease.ends_on::text
+       FROM shop_leases lease JOIN customers customer ON customer.id=lease.customer_id
+       WHERE lease.shop_id=$1 ORDER BY lease.starts_on DESC,lease.id`,
+      [shopId],
+    ),
+    db().query(
+      `SELECT summary.id,summary.number,summary.status,summary.payment_status,summary.customer_name,
+        to_char(link.month,'YYYY-MM') AS month,link.period_start::text,link.period_end::text,
+        summary.total,summary.paid,summary.balance
+       FROM rental_invoices link JOIN shop_leases lease ON lease.id=link.lease_id
+       JOIN invoice_summary summary ON summary.id=link.invoice_id
+       WHERE lease.shop_id=$1 ORDER BY link.month DESC,summary.id LIMIT 120`,
+      [shopId],
+    ),
+  ]);
+  send(res, {
+    currency: settings.currency,
+    today: settings.today,
+    shop,
+    rentals: rentals.rows,
+    bills: bills.rows,
+  });
+});
+
 async function checkFree(
   client: Db,
   shopId: string,
