@@ -210,7 +210,7 @@ export function printInvoice(
 
   const metaWidth = 164;
   const supplierWidth = width - metaWidth;
-  const logoOffset = business.logo ? 65 : 0;
+  const logoOffset = business.logo ? 88 : 0;
   const metadata = [
     ...(proforma
       ? []
@@ -233,7 +233,7 @@ export function printInvoice(
   const metadataHeight = metadata.reduce((total, row) => total + row.height, 0);
   const supplierHeight = Math.max(
     metadataHeight,
-    logoOffset + 10,
+    business.logo ? 71 : 0,
     heightFor(supplier, supplierWidth - 16 - logoOffset) + 16,
   );
   box(margin, y, supplierWidth, supplierHeight);
@@ -242,8 +242,11 @@ export function printInvoice(
     try {
       const data = business.logo.split(',')[1];
       if (data)
+        // Centred in its own space beside the address
         pdf.image(Buffer.from(data, 'base64'), margin + 8, y + 8, {
-          fit: [55, 55],
+          fit: [80, supplierHeight - 16],
+          align: 'center',
+          valign: 'center',
         });
     } catch {
       // Keep the supplier details visible if the saved logo cannot be decoded.
