@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { audit, db, one, transaction } from '../../database/query.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
+import { audit, db, one } from '../../database/query.js';
 import {
   ApiError,
   name,
@@ -57,11 +62,14 @@ const schema = z.object({
   cancellation_policy: text,
 });
 
-export type Settings = z.output<typeof schema> & { today: string };
+export type Settings = z.output<typeof schema> & {
+  today: string;
+  updated_at: Date;
+};
 
 export const settingsSql = `SELECT name,logo,address,phone,email,gstin,bank_details,currency,timezone,invoice_prefix,rental_invoice_prefix,
   booking_prefix,tax_rate,to_char(check_in,'HH24:MI') AS check_in,to_char(check_out,'HH24:MI') AS check_out,
-  payment_methods,invoice_footer,cancellation_policy,(now() AT TIME ZONE timezone)::date::text AS today
+  payment_methods,invoice_footer,cancellation_policy,updated_at,(now() AT TIME ZONE timezone)::date::text AS today
   FROM business_settings WHERE id`;
 
 export const settingsRouter = Router();
@@ -83,9 +91,11 @@ const cancellationRules = z.object({
 
 settingsRouter.patch('/cancellation-policy', adminOnly, async (req, res) => {
   const rules = cancellationRules.parse(req.body);
-  const result = await transaction(async (client) => {
+  const { base_updated_at } = deviceDetails(req.body);
+  const result = await onceTransaction(req, account(res).id, async (client) => {
+    await checkVersion(client, 'business_settings', 'true', base_updated_at);
     await client.query(
-      'UPDATE business_settings SET cancellation_policy=$1 WHERE id',
+      'UPDATE business_settings SET cancellation_policy=$1,updated_at=now() WHERE id',
       [JSON.stringify(rules)],
     );
     await audit(client, account(res).id, 'updated', 'settings', null, {
@@ -98,7 +108,9 @@ settingsRouter.patch('/cancellation-policy', adminOnly, async (req, res) => {
 
 settingsRouter.put('/', adminOnly, async (req, res) => {
   const input = schema.parse(req.body);
-  const result = await transaction(async (client) => {
+  const { base_updated_at } = deviceDetails(req.body);
+  const result = await onceTransaction(req, account(res).id, async (client) => {
+    await checkVersion(client, 'business_settings', 'true', base_updated_at);
     const valid = await one<{ valid: boolean }>(
       client,
       'SELECT EXISTS(SELECT 1 FROM pg_timezone_names WHERE name=$1) AS valid',
@@ -116,7 +128,7 @@ settingsRouter.put('/', adminOnly, async (req, res) => {
         req.body.cancellation_policy !== undefined,
     );
     await client.query(
-      `UPDATE business_settings SET ${keys.map((key, index) => `${key}=$${index + 1}`).join(', ')} WHERE id`,
+      `UPDATE business_settings SET ${keys.map((key, index) => `${key}=$${index + 1}`).join(', ')},updated_at=now() WHERE id`,
       keys.map((key) => input[key]),
     );
     await audit(client, account(res).id, 'updated', 'settings', null);

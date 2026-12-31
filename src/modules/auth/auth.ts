@@ -5,6 +5,11 @@ import jwt from 'jsonwebtoken';
 import { ipKeyGenerator, rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { env } from '../../config/env.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
 import { audit, db, one, transaction } from '../../database/query.js';
 import { errorResponse } from '../../utils/apiResponse.js';
 import { ApiError, email, name, paramId, send } from '../../utils/http.js';
@@ -242,7 +247,7 @@ export const staffRouter = Router();
 staffRouter.use(adminOnly);
 staffRouter.get('/', async (_req, res) => {
   const result = await db().query<Account>(
-    'SELECT id, name, email, role, active FROM users ORDER BY name, id',
+    'SELECT id,name,email,role,active,updated_at FROM users ORDER BY name,id',
   );
   send(res, result.rows);
 });
@@ -281,8 +286,9 @@ staffRouter.patch('/:id', async (req, res) => {
       'You cannot deactivate or demote your own administrator account.',
     );
   }
+  const { base_updated_at } = deviceDetails(req.body);
   const hash = input.password ? await bcrypt.hash(input.password, 12) : null;
-  const user = await transaction(async (client) => {
+  const user = await onceTransaction(req, author.id, async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(629273505)');
     const current = await one<Account>(
       client,
@@ -301,10 +307,11 @@ staffRouter.patch('/:id', async (req, res) => {
       'SELECT id,role,active FROM users WHERE id=$1 FOR UPDATE',
       [userId],
     );
+    await checkVersion(client, 'users', userId, base_updated_at);
     const updated = await one<Account>(
       client,
-      `UPDATE users SET name=$2,email=$3,role=$4,active=$5,password_hash=coalesce($6,password_hash)
-      WHERE id=$1 RETURNING id,name,email,role,active`,
+      `UPDATE users SET name=$2,email=$3,role=$4,active=$5,password_hash=coalesce($6,password_hash),updated_at=now()
+      WHERE id=$1 RETURNING id,name,email,role,active,updated_at`,
       [userId, input.name, input.email, input.role, input.active, hash],
     );
     if (hash || prior.role !== input.role || !input.active)

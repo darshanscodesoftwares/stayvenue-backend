@@ -1,4 +1,4 @@
-import { gstBreakdown } from '../billing/gst.js';
+import { gstBreakdowns } from '../billing/gst.js';
 import {
   cancellationLocalTime,
   cancellationPolicy,
@@ -7,7 +7,7 @@ import {
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
-import { audit, db, one, paginate } from '../../database/query.js';
+import { audit, db, groupBy, one, paginate } from '../../database/query.js';
 import {
   ApiError,
   dateQuery,
@@ -23,7 +23,11 @@ import {
   text,
 } from '../../utils/http.js';
 import { account } from '../auth/auth.js';
-import { onceTransaction } from '../../database/idempotency.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
 import {
   paymentStatuses,
   pricing,
@@ -96,8 +100,16 @@ type Summary = {
 };
 
 export async function bookingDetail(runner: Db, bookingId: string) {
-  const booking = await one<
+  const [booking] = await bookingDetails(runner, [bookingId]);
+  if (!booking) throw new ApiError(404, 'NOT_FOUND', 'Record not found');
+  return booking;
+}
+
+/** Several bookings at once, with a fixed number of queries. */
+export async function bookingDetails(runner: Db, ids: string[]) {
+  const { rows } = await runner.query<
     {
+      id: string;
       invoice_status: string | null;
       invoice_total: string | null;
       total: string;
@@ -106,7 +118,6 @@ export async function bookingDetail(runner: Db, bookingId: string) {
       cancellation_policy: string | null;
     } & Record<string, unknown>
   >(
-    runner,
     `SELECT b.*,
     to_char(b.starts_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS starts_local,
     to_char(b.ends_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS ends_local,
@@ -114,30 +125,35 @@ export async function bookingDetail(runner: Db, bookingId: string) {
     FROM booking_summary b JOIN bookings head ON head.id=b.id CROSS JOIN business_settings s
     LEFT JOIN booking_policies policy ON policy.booking_id=b.id
     LEFT JOIN booking_cancellations cancellation ON cancellation.booking_id=b.id
-    LEFT JOIN invoice_summary i ON i.booking_id=b.id AND i.status <> 'cancelled' WHERE b.id=$1 AND s.id`,
-    [bookingId],
+    LEFT JOIN invoice_summary i ON i.booking_id=b.id AND i.status <> 'cancelled' WHERE b.id=ANY($1::uuid[]) AND s.id`,
+    [ids],
   );
-  const items = await runner.query(
+  const items = await runner.query<
+    { booking_id: string } & Parameters<
+      typeof cancellationPreview
+    >[0]['items'][number]
+  >(
     `SELECT i.*, round(i.quantity*i.unit_price,2) AS amount,
       to_char(i.starts_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS start,
       to_char(i.ends_at AT TIME ZONE s.timezone,'YYYY-MM-DD"T"HH24:MI') AS "end"
-      FROM booking_items i CROSS JOIN business_settings s WHERE booking_id=$1 AND s.id ORDER BY position`,
-    [bookingId],
+      FROM booking_items i CROSS JOIN business_settings s WHERE booking_id=ANY($1::uuid[]) AND s.id ORDER BY position`,
+    [ids],
   );
-  const payments = await runner.query(
-    `SELECT p.id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency,refundable_payment(p.id) AS refundable_amount,
+  const payments = await runner.query<{ booking_id: string }>(
+    `SELECT p.id,p.booking_id,p.receipt_number,p.kind,p.method,p.amount,p.net,p.refunded,p.reference,p.notes,p.received_at,p.currency,refundable_payment(p.id) AS refundable_amount,
       (SELECT request_id FROM payments WHERE id=p.id) AS request_id
-      FROM payment_balances p WHERE p.booking_id=$1 ORDER BY p.received_at DESC`,
-    [bookingId],
+      FROM payment_balances p WHERE p.booking_id=ANY($1::uuid[]) ORDER BY p.received_at DESC`,
+    [ids],
   );
-  return {
+  const gst = await gstBreakdowns(runner, ids, 'booking');
+  const itemsOf = groupBy(items.rows, (row) => row.booking_id);
+  const paymentsOf = groupBy(payments.rows, (row) => row.booking_id);
+  return rows.map((booking) => ({
     ...booking,
-    gst_breakdown: booking.cancellation
-      ? undefined
-      : await gstBreakdown(runner, bookingId, 'booking'),
-    items: items.rows,
-    payments: payments.rows,
-  };
+    gst_breakdown: booking.cancellation ? undefined : gst.get(booking.id),
+    items: itemsOf.get(booking.id) ?? [],
+    payments: paymentsOf.get(booking.id) ?? [],
+  }));
 }
 
 async function saveItems(
@@ -380,12 +396,7 @@ for (const method of ['post', 'put'] as const) {
     const input = bookingSchema.parse(req.body);
     const recordId = updating ? paramId(req) : null;
     // Sync details: a device-chosen ID for new bookings, and the version edited.
-    const sync = z
-      .object({
-        id: id.optional(),
-        base_updated_at: z.iso.datetime({ offset: true }).optional(),
-      })
-      .parse(req.body);
+    const sync = deviceDetails(req.body);
     const result = await onceTransaction(
       req,
       account(res).id,
@@ -469,13 +480,15 @@ for (const method of ['post', 'put'] as const) {
             await one<{ id: string }>(
               client,
               `INSERT INTO bookings
-        (customer_id,status,guests,event_name,event_type,notes,package_price,discount_type,discount_value,tax_rate,lodging_guests,reference,currency,id)
-        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 || '-' || nextval('booking_number'),$13,coalesce($14::uuid,gen_random_uuid())) RETURNING id`,
+        (customer_id,status,guests,event_name,event_type,notes,package_price,discount_type,discount_value,tax_rate,lodging_guests,reference,currency,id,created_at)
+        VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12 || '-' || nextval('booking_number'),$13,coalesce($14::uuid,gen_random_uuid()),$15) RETURNING id`,
               [
                 ...values,
                 settings.booking_prefix,
                 settings.currency,
                 sync.id ?? null,
+                // The free cancellation time runs from when it was booked.
+                sync.made_at,
               ],
             )
           ).id;
@@ -525,6 +538,8 @@ bookingRouter.post('/:id/status', async (req, res) => {
       'REASON_REQUIRED',
       'Enter a reason for cancellation.',
     );
+  // The fee depends on when the guest cancelled, not on when it synced.
+  const { made_at, base_updated_at } = deviceDetails(req.body);
   const data = await onceTransaction(req, account(res).id, async (client) => {
     const booking = await one<{ status: Status; updated_at: Date }>(
       client,
@@ -538,6 +553,7 @@ bookingRouter.post('/:id/status', async (req, res) => {
         'This status change is unavailable.',
       );
     if (input.status === 'cancelled') {
+      await checkVersion(client, 'bookings', bookingId, base_updated_at);
       const current = await bookingDetail(client, bookingId);
       const settings = await one<Settings>(client, settingsSql);
       const cancellation = cancellationPreview(
@@ -555,7 +571,8 @@ bookingRouter.post('/:id/status', async (req, res) => {
           current.cancellation_policy ?? settings.cancellation_policy,
         ),
         input.cause,
-        cancellationLocalTime(settings.timezone),
+        cancellationLocalTime(settings.timezone, made_at),
+        made_at.getTime(),
       );
       if (
         input.expected_total !== undefined &&
@@ -622,7 +639,7 @@ bookingRouter.post('/:id/status', async (req, res) => {
       'status_changed',
       'booking',
       bookingId,
-      input,
+      { ...input, made_at },
     );
     return {
       ...(await bookingDetail(client, bookingId)),

@@ -1,6 +1,11 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
 import { audit, db, one, transaction } from '../../database/query.js';
 import {
   ApiError,
@@ -55,7 +60,7 @@ rentalRouter.get('/', async (req, res) => {
       lease.id AS lease_id,lease.customer_id,customer.name AS tenant,customer.mobile,
       customer.email,customer.address,customer.gstin,
       lease.monthly_rent::text,lease.monthly_maintenance::text,lease.security_deposit::text,
-      lease.starts_on::text,lease.ends_on::text,
+      lease.starts_on::text,lease.ends_on::text,lease.updated_at,
       ${billable} AS billable,${periodStart}::text AS period_start,${periodStart}<=$2::date AS due,
       bill.id AS invoice_id,bill.number AS invoice_number,bill.status AS invoice_status,
       bill.payment_status,bill.total,bill.balance,
@@ -110,72 +115,84 @@ for (const method of ['post', 'put'] as const) {
         input.starts_on,
         input.ends_on,
       ];
-      const result = await transaction(async (client) => {
-        const prior = updating
-          ? await one<{
-              id: string;
-              shop_id: string;
-              customer_id: string;
-              starts_on: string;
-            }>(
+      const device = deviceDetails(req.body);
+      const result = await onceTransaction(
+        req,
+        account(res).id,
+        async (client) => {
+          const prior = updating
+            ? await one<{
+                id: string;
+                shop_id: string;
+                customer_id: string;
+                starts_on: string;
+              }>(
+                client,
+                'SELECT id,shop_id,customer_id,starts_on::text FROM shop_leases WHERE id=$1',
+                [paramId(req)],
+              )
+            : null;
+          if (prior)
+            await checkVersion(
               client,
-              'SELECT id,shop_id,customer_id,starts_on::text FROM shop_leases WHERE id=$1',
-              [paramId(req)],
-            )
-          : null;
-        const { today } = await one<Settings>(client, settingsSql);
-        const shopId = prior?.shop_id ?? id.parse(req.body.shop_id);
-        // Two people cannot give the same shop to different tenants.
-        await one(client, 'SELECT id FROM shops WHERE id=$1 FOR UPDATE', [
-          shopId,
-        ]);
-        await checkFree(client, shopId, input, prior?.id ?? null);
-        if (prior && prior.customer_id !== input.customer_id) {
-          const billed = await client.query(
-            'SELECT 1 FROM rental_invoices WHERE lease_id=$1 LIMIT 1',
-            [prior.id],
-          );
-          if (billed.rowCount)
-            throw new ApiError(
-              409,
-              'RENTAL_BILLED',
-              'This tenant already has bills. End this rental and add the new tenant.',
+              'shop_leases',
+              prior.id,
+              device.base_updated_at,
             );
-        }
-        const lease = prior
-          ? await one<{ id: string }>(
-              client,
-              `UPDATE shop_leases SET customer_id=$1,monthly_rent=$2,monthly_maintenance=$3,
-                security_deposit=$4,starts_on=$5,ends_on=$6,updated_at=now() WHERE id=$7 RETURNING id`,
-              [...values, prior.id],
-            )
-          : await one<{ id: string }>(
-              client,
-              `INSERT INTO shop_leases(customer_id,monthly_rent,monthly_maintenance,security_deposit,starts_on,ends_on,shop_id,billed_through)
-                VALUES($1,$2,$3,$4,$5,$6,$7,rental_billed_before($5,$8)) RETURNING id`,
-              [...values, shopId, today],
+          const { today } = await one<Settings>(client, settingsSql);
+          const shopId = prior?.shop_id ?? id.parse(req.body.shop_id);
+          // Two people cannot give the same shop to different tenants.
+          await one(client, 'SELECT id FROM shops WHERE id=$1 FOR UPDATE', [
+            shopId,
+          ]);
+          await checkFree(client, shopId, input, prior?.id ?? null);
+          if (prior && prior.customer_id !== input.customer_id) {
+            const billed = await client.query(
+              'SELECT 1 FROM rental_invoices WHERE lease_id=$1 LIMIT 1',
+              [prior.id],
             );
-        if (prior && prior.starts_on !== input.starts_on)
-          await client.query(
-            `UPDATE shop_leases SET billed_through=rental_billed_before(starts_on,$2)
+            if (billed.rowCount)
+              throw new ApiError(
+                409,
+                'RENTAL_BILLED',
+                'This tenant already has bills. End this rental and add the new tenant.',
+              );
+          }
+          const lease = prior
+            ? await one<{ id: string }>(
+                client,
+                `UPDATE shop_leases SET customer_id=$1,monthly_rent=$2,monthly_maintenance=$3,
+                security_deposit=$4,starts_on=$5,ends_on=$6,updated_at=now() WHERE id=$7 RETURNING id,updated_at`,
+                [...values, prior.id],
+              )
+            : await one<{ id: string }>(
+                client,
+                `INSERT INTO shop_leases(customer_id,monthly_rent,monthly_maintenance,security_deposit,starts_on,ends_on,shop_id,billed_through,id)
+                VALUES($1,$2,$3,$4,$5,$6,$7,rental_billed_before($5,$8),coalesce($9::uuid,gen_random_uuid())) RETURNING id,updated_at`,
+                [...values, shopId, today, device.id ?? null],
+              );
+          if (prior && prior.starts_on !== input.starts_on)
+            await client.query(
+              `UPDATE shop_leases SET billed_through=rental_billed_before(starts_on,$2)
               WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM rental_invoices WHERE lease_id=$1)`,
-            [prior.id, today],
+              [prior.id, today],
+            );
+          // Anyone renting a shop is listed as a tenant.
+          await client.query(
+            "UPDATE customers SET kind='tenant' WHERE id=$1 AND kind<>'tenant'",
+            [input.customer_id],
           );
-        // Anyone renting a shop is listed as a tenant.
-        await client.query(
-          "UPDATE customers SET kind='tenant' WHERE id=$1 AND kind<>'tenant'",
-          [input.customer_id],
-        );
-        await audit(
-          client,
-          account(res).id,
-          updating ? 'updated' : 'created',
-          'shop_lease',
-          lease.id,
-        );
-        await billDue(client, lease.id);
-        return lease;
-      });
+          await audit(
+            client,
+            account(res).id,
+            updating ? 'updated' : 'created',
+            'shop_lease',
+            lease.id,
+          );
+          await billDue(client, lease.id);
+          return lease;
+        },
+      );
       send(res, result, updating ? 200 : 201);
     },
   );
@@ -184,7 +201,13 @@ for (const method of ['post', 'put'] as const) {
 /** Drafts a month's bills, skipping any rental already billed for it. */
 async function billMonth(
   client: Db,
-  bill: { month: string; lease: string | null; dueOnly: boolean },
+  bill: {
+    month: string;
+    lease: string | null;
+    dueOnly: boolean;
+    /** The ID a device already gave the bill of this one shop. */
+    invoice?: string;
+  },
   actor: string | null,
 ) {
   const settings = await one<Settings>(client, settingsSql);
@@ -222,9 +245,15 @@ async function billMonth(
   for (const lease of rows) {
     const invoice = await one<{ id: string }>(
       client,
-      `INSERT INTO invoices(customer_id,invoice_date,discount_type,discount_value,tax_rate,currency)
-        VALUES($1,$2,'fixed',0,$3,$4) RETURNING id`,
-      [lease.customer_id, settings.today, settings.tax_rate, settings.currency],
+      `INSERT INTO invoices(customer_id,invoice_date,discount_type,discount_value,tax_rate,currency,id)
+        VALUES($1,$2,'fixed',0,$3,$4,coalesce($5::uuid,gen_random_uuid())) RETURNING id`,
+      [
+        lease.customer_id,
+        settings.today,
+        settings.tax_rate,
+        settings.currency,
+        bill.invoice ?? null,
+      ],
     );
     await client.query(
       `INSERT INTO rental_invoices(invoice_id,lease_id,month,shop,period_start,period_end,rental_ends)
@@ -301,9 +330,11 @@ export const createDueBills = () => transaction((client) => billDue(client));
 
 /** Creates missing bills as drafts, to check before issuing. One shop can be billed early. */
 rentalRouter.post('/bills', async (req, res) => {
-  const input = z.object({ month, lease_id: id.optional() }).parse(req.body);
+  const input = z
+    .object({ month, lease_id: id.optional(), invoice_id: id.optional() })
+    .parse(req.body);
   const first = input.month + '-01';
-  const created = await transaction(async (client) => {
+  const result = await onceTransaction(req, account(res).id, async (client) => {
     const { today } = await one<Settings>(client, settingsSql);
     const { early } = await one<{ early: boolean }>(
       client,
@@ -316,15 +347,31 @@ rentalRouter.post('/bills', async (req, res) => {
         'BILL_TOO_EARLY',
         'Bills can be created up to one month ahead.',
       );
-    return billMonth(
+    const created = await billMonth(
       client,
       {
         month: first,
         lease: input.lease_id ?? null,
         dueOnly: !input.lease_id,
+        invoice: input.lease_id && input.invoice_id,
       },
       account(res).id,
     );
+    if (created.length || !input.lease_id)
+      return { created: created.length, invoices: created };
+    // Already billed, perhaps automatically: the device continues with that bill.
+    const current = await client.query<{ id: string }>(
+      `SELECT i.id FROM rental_invoices bill JOIN invoices i ON i.id=bill.invoice_id
+        WHERE bill.lease_id=$1 AND bill.month=$2 AND i.status<>'cancelled'`,
+      [input.lease_id, first],
+    );
+    if (!current.rows[0] && input.invoice_id)
+      throw new ApiError(
+        409,
+        'NOT_BILLABLE',
+        'This rental has no bill to create for that month.',
+      );
+    return { created: 0, invoices: current.rows.map((row) => row.id) };
   });
-  send(res, { created: created.length, invoices: created }, 201);
+  send(res, result, 201);
 });

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
+import { deviceDetails } from '../../database/idempotency.js';
 import { audit, db, one, paginate, transaction } from '../../database/query.js';
 import {
   ApiError,
@@ -29,6 +30,8 @@ const inputSchema = z.object({
   notes: text,
   // When the money was collected, if it was recorded offline.
   received_at: z.iso.datetime({ offset: true }).optional(),
+  // The payments shown when this one was typed in.
+  known: z.array(id).max(1000).optional(),
 });
 
 type Target = {
@@ -86,6 +89,26 @@ async function lockTarget(
     invoice: bookingId ? null : recordId,
     ...summary,
   };
+}
+
+/** Refuses a change of a payment that was refunded since it was read. */
+export async function checkRefunds(
+  client: Db,
+  paymentId: string,
+  known: number | undefined,
+) {
+  if (known === undefined) return;
+  const { same } = await one<{ same: boolean }>(
+    client,
+    'SELECT refunded=$2::numeric AS same FROM payment_balances WHERE id=$1',
+    [paymentId, known],
+  );
+  if (!same)
+    throw new ApiError(
+      409,
+      'REFUND_CHECK',
+      'Another refund was recorded on this payment in the meantime. Check it before you go on.',
+    );
 }
 
 export const paymentRouter = Router();
@@ -174,6 +197,20 @@ paymentRouter.post('/', async (req, res) => {
         'DEPOSIT_TARGET',
         'Security deposits belong to bookings.',
       );
+    if (input.known) {
+      // Two people may have typed in the same money, so a person decides.
+      const others = await client.query(
+        `SELECT 1 FROM payments WHERE kind=$3 AND NOT id=ANY($4::uuid[])
+          AND (booking_id=$1 OR invoice_id=$2) LIMIT 1`,
+        [target.booking, target.invoice, input.kind, input.known],
+      );
+      if (others.rowCount)
+        throw new ApiError(
+          409,
+          'PAYMENT_CHECK',
+          'Another payment was recorded here in the meantime. Check that this is not the same one.',
+        );
+    }
     const settings = await one<{ payment_methods: string[] }>(
       client,
       'SELECT payment_methods FROM business_settings WHERE id',
@@ -218,8 +255,9 @@ paymentRouter.post('/', async (req, res) => {
     const record = await one<PaymentRecord>(
       client,
       `INSERT INTO payments
-      (request_id,booking_id,invoice_id,kind,method,amount,currency,reference,notes,created_by,received_at)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(coalesce($11::timestamptz,now()),now())) RETURNING *`,
+      (id,request_id,booking_id,invoice_id,kind,method,amount,currency,reference,notes,created_by,received_at)
+      -- The device knows the payment by this ID, so it can refund it offline.
+      VALUES($1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,least(coalesce($11::timestamptz,now()),now())) RETURNING *`,
       [
         input.request_id,
         target.booking,
@@ -252,6 +290,7 @@ paymentRouter.post('/:id/refunds', adminOnly, async (req, res) => {
       reference: text,
     })
     .parse(req.body);
+  const { made_at, base_refunded } = deviceDetails(req.body);
   const result = await transaction(async (client) => {
     await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,2))', [
       input.request_id,
@@ -291,6 +330,7 @@ paymentRouter.post('/:id/refunds', adminOnly, async (req, res) => {
         reused: true,
       };
     }
+    await checkRefunds(client, paymentId, base_refunded);
     const { over } = await one<{ over: boolean }>(
       client,
       'SELECT $2::numeric>refundable_payment(id) AS over FROM payment_balances WHERE id=$1',
@@ -304,8 +344,8 @@ paymentRouter.post('/:id/refunds', adminOnly, async (req, res) => {
       );
     const record = await one(
       client,
-      `INSERT INTO refunds(request_id,payment_id,amount,reason,reference,created_by)
-      VALUES($1,$2,$3,$4,$5,$6) RETURNING *`,
+      `INSERT INTO refunds(request_id,payment_id,amount,reason,reference,created_by,refunded_at)
+      VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
       [
         input.request_id,
         paymentId,
@@ -313,6 +353,7 @@ paymentRouter.post('/:id/refunds', adminOnly, async (req, res) => {
         input.reason,
         input.reference,
         account(res).id,
+        made_at,
       ],
     );
     await audit(client, account(res).id, 'refunded', 'payment', paymentId, {

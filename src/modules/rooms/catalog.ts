@@ -18,7 +18,11 @@ import {
   text,
 } from '../../utils/http.js';
 import { account, adminOnly } from '../auth/auth.js';
-import { onceTransaction } from '../../database/idempotency.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
 
 const capacity = z.coerce.number().int().min(1).max(100000);
 const price = { default_price: money };
@@ -228,13 +232,18 @@ for (const [route, config] of Object.entries(definitions)) {
         const actor = account(res);
         const statusOnly =
           route === 'rooms' && updating && actor.role !== 'admin';
+        const device = deviceDetails(req.body);
+        // The room status form accepts nothing but the status.
+        const body = { ...req.body };
+        delete body.base_updated_at;
+        delete body.made_at;
         const payload = statusOnly
           ? definitions.rooms.schema
               .pick({ status: true })
               .required()
               .strict()
-              .parse(req.body)
-          : config.schema.parse(req.body);
+              .parse(body)
+          : config.schema.parse(body);
         const result = await onceTransaction(req, actor.id, async (client) => {
           const currency =
             route === 'expenses' && !updating
@@ -246,11 +255,15 @@ for (const [route, config] of Object.entries(definitions)) {
                 ).currency
               : null;
           const data = currency ? { ...payload, currency } : { ...payload };
-          // A customer added offline already has its ID on the device.
-          if (route === 'customers' && !updating) {
-            const chosen = id.optional().parse(req.body.id);
-            if (chosen) Object.assign(data, { id: chosen });
-          }
+          // A record added offline already has its ID on the device.
+          if (!updating && device.id) Object.assign(data, { id: device.id });
+          if (recordId)
+            await checkVersion(
+              client,
+              config.table,
+              recordId,
+              device.base_updated_at,
+            );
           if (
             route === 'customers' &&
             updating &&

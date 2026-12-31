@@ -1,8 +1,14 @@
 import { Router } from 'express';
 import type { Db } from '../../database/query.js';
-import { audit, one, transaction } from '../../database/query.js';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
+import { audit, one } from '../../database/query.js';
 import { ApiError, paramId, send } from '../../utils/http.js';
 import { account, adminOnly } from '../auth/auth.js';
+import { checkRefunds } from '../payments/payments.js';
 
 type Rule = {
   table: string;
@@ -174,13 +180,23 @@ for (const [route, rule] of Object.entries(rules))
         'SELF_DELETE',
         'You cannot delete your own account.',
       );
-    await transaction(async (client) => {
+    const device = deviceDetails(req.body);
+    await onceTransaction(req, actor.id, async (client) => {
       await lockParents(client, rule.table, recordId);
       const record = await one(
         client,
         `SELECT ${rule.keep} FROM ${rule.table} WHERE id=$1 FOR UPDATE`,
         [recordId],
       );
+      if (route === 'payments')
+        await checkRefunds(client, recordId, device.base_refunded);
+      else
+        await checkVersion(
+          client,
+          rule.table,
+          recordId,
+          device.base_updated_at,
+        );
       for (const [sql, message] of rule.blocked ?? []) {
         const found = await client.query(`${sql} LIMIT 1`, [recordId]);
         if (found.rowCount) throw new ApiError(409, 'RECORD_IN_USE', message);
@@ -188,6 +204,7 @@ for (const [route, rule] of Object.entries(rules))
       for (const sql of rule.parts ?? []) await client.query(sql, [recordId]);
       await client.query(`DELETE FROM ${rule.table} WHERE id=$1`, [recordId]);
       await audit(client, actor.id, 'deleted', rule.table, recordId, record);
+      return { id: recordId };
     });
     send(res, { id: recordId });
   });

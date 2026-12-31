@@ -1,8 +1,13 @@
-import { gstBreakdown } from '../billing/gst.js';
+import { gstBreakdowns } from '../billing/gst.js';
 import { Router, type Response } from 'express';
 import { z } from 'zod';
+import {
+  checkVersion,
+  deviceDetails,
+  onceTransaction,
+} from '../../database/idempotency.js';
 import type { Db } from '../../database/query.js';
-import { audit, db, one, paginate, transaction } from '../../database/query.js';
+import { audit, db, groupBy, one, paginate } from '../../database/query.js';
 import {
   ApiError,
   date,
@@ -84,33 +89,47 @@ async function customerDetails(client: Db, id: string) {
 async function snapshotSettings(client: Db) {
   return one<Settings>(client, settingsSql);
 }
-async function invoiceDetail(client: Db, invoiceId: string) {
-  const head = await one<InvoiceHead>(
-    client,
-    `SELECT summary.*,summary.invoice_date::text AS invoice_day,
+export async function invoiceDetail(client: Db, invoiceId: string) {
+  const [invoice] = await invoiceDetails(client, [invoiceId]);
+  if (!invoice) throw new ApiError(404, 'NOT_FOUND', 'Record not found');
+  return invoice;
+}
+
+/** Several invoices at once, with a fixed number of queries. */
+export async function invoiceDetails(
+  client: Db,
+  ids: string[],
+  { logo = true } = {},
+) {
+  const heads = await client.query<InvoiceHead>(
+    `SELECT summary.*,${logo ? '' : "summary.business_snapshot - 'logo' AS business_snapshot,"}summary.invoice_date::text AS invoice_day,
        cancellation.details AS cancellation, booking.cancelled_reason AS cancellation_reason
        FROM invoice_summary summary
        LEFT JOIN booking_cancellations cancellation ON cancellation.booking_id=summary.booking_id
-       LEFT JOIN bookings booking ON booking.id=summary.booking_id WHERE summary.id=$1`,
-    [invoiceId],
+       LEFT JOIN bookings booking ON booking.id=summary.booking_id WHERE summary.id=ANY($1::uuid[])`,
+    [ids],
   );
-  const { customer_snapshot, business_snapshot, ...publicHead } = head;
-  const lines = await client.query<InvoiceItem>(
-    'SELECT *,round(quantity*unit_price,2) AS amount FROM invoice_items WHERE invoice_id=$1 ORDER BY position',
-    [invoiceId],
+  const lines = await client.query<InvoiceItem & { invoice_id: string }>(
+    'SELECT *,round(quantity*unit_price,2) AS amount FROM invoice_items WHERE invoice_id=ANY($1::uuid[]) ORDER BY position',
+    [ids],
   );
   const payments = await client.query<{
+    invoice_id: string | null;
+    booking_id: string | null;
     receipt_number: string;
     method: string;
     amount: string;
     refunded: string;
     received_at: Date;
   }>(
-    `SELECT id,receipt_number,method,amount,net,refunded,reference,notes,received_at,currency,refundable_payment(id) AS refundable_amount FROM payment_balances
-      WHERE kind='payment' AND (invoice_id=$1 OR booking_id=$2) ORDER BY received_at DESC`,
-    [invoiceId, head.booking_id],
+    `SELECT id,invoice_id,booking_id,receipt_number,method,amount,net,refunded,reference,notes,received_at,currency,refundable_payment(id) AS refundable_amount,
+      (SELECT request_id FROM payments WHERE id=payment_balances.id) AS request_id FROM payment_balances
+      WHERE kind='payment' AND (invoice_id=ANY($1::uuid[]) OR booking_id=ANY($2::uuid[])) ORDER BY received_at DESC`,
+    [ids, heads.rows.flatMap((head) => head.booking_id ?? [])],
   );
-  const rental = await client.query<{
+  const rentals = await client.query<{
+    invoice_id: string;
+    lease_id: string;
     shop: string;
     month: string;
     month_label: string;
@@ -118,25 +137,45 @@ async function invoiceDetail(client: Db, invoiceId: string) {
     period_end: string | null;
     rental_ends: string | null;
   }>(
-    `SELECT shop,to_char(month,'YYYY-MM') AS month,period_start::text,period_end::text,rental_ends::text,
+    `SELECT invoice_id,lease_id,shop,to_char(month,'YYYY-MM') AS month,period_start::text,period_end::text,rental_ends::text,
       CASE WHEN period_start IS NULL OR (extract(day FROM period_start)=1 AND period_end=(period_start + interval '1 month')::date - 1)
         THEN to_char(month,'FMMonth YYYY')
         ELSE to_char(period_start,'FMDD Mon YYYY') || ' to ' || to_char(period_end,'FMDD Mon YYYY') END AS month_label
-      FROM rental_invoices WHERE invoice_id=$1`,
-    [invoiceId],
+      FROM rental_invoices WHERE invoice_id=ANY($1::uuid[])`,
+    [ids],
   );
-  const customer =
-    customer_snapshot ?? (await customerDetails(client, head.customer_id));
-  const business = business_snapshot ?? (await snapshotSettings(client));
-  return {
-    ...publicHead,
-    gst_breakdown: await gstBreakdown(client, invoiceId, 'invoice'),
-    rental: rental.rows[0],
-    items: lines.rows,
-    payments: payments.rows,
-    customer,
-    business,
-  };
+  const people = await client.query<{
+    id: string;
+    details: Record<string, string>;
+  }>(
+    `SELECT id,jsonb_build_object('name',name,'mobile',mobile,'email',email,'address',address,'gstin',gstin) AS details
+      FROM customers WHERE id=ANY($1::uuid[])`,
+    [heads.rows.map((head) => head.customer_id)],
+  );
+  const customers = new Map(people.rows.map((row) => [row.id, row.details]));
+  const settings = await snapshotSettings(client);
+  const gst = await gstBreakdowns(client, ids, 'invoice');
+  // A booking's payments also count for its invoice.
+  const paymentsOf = groupBy(
+    payments.rows,
+    (row) => row.booking_id ?? row.invoice_id ?? '',
+  );
+  const linesOf = groupBy(lines.rows, (row) => row.invoice_id);
+  return heads.rows.map((head) => {
+    const { customer_snapshot, business_snapshot, ...publicHead } = head;
+    return {
+      ...publicHead,
+      gst_breakdown: gst.get(head.id),
+      rental: rentals.rows.find((row) => row.invoice_id === head.id),
+      items: linesOf.get(head.id) ?? [],
+      payments: paymentsOf.get(head.booking_id ?? head.id) ?? [],
+      customer: customer_snapshot ?? customers.get(head.customer_id) ?? {},
+      business: business_snapshot ?? {
+        ...settings,
+        ...(logo ? {} : { logo: '' }),
+      },
+    };
+  });
 }
 
 export type PrintableInvoice = Awaited<ReturnType<typeof invoiceDetail>> & {
@@ -237,6 +276,71 @@ async function draftFromBooking(client: Db, booking_id: string) {
   return { invoiceId: invoice.id, created: true };
 }
 
+/** An invoice issued offline sends the total it showed, which must still be right. */
+const issueInput = z.object({ expected_total: money.optional() });
+
+async function issueInvoice(
+  client: Db,
+  invoiceId: string,
+  actor: string,
+  expected?: string,
+) {
+  const invoice = await lockInvoice(client, invoiceId);
+  if (expected !== undefined) {
+    const { same } = await one<{ same: boolean }>(
+      client,
+      'SELECT total=$2::numeric AS same FROM invoice_summary WHERE id=$1',
+      [invoiceId, expected],
+    );
+    if (!same)
+      throw new ApiError(
+        409,
+        'INVOICE_CHANGED',
+        'The charges changed after this invoice was made offline. Discard it, check the booking or bill, and issue it again.',
+      );
+  }
+  if (invoice.status === 'issued') return invoiceDetail(client, invoiceId);
+  if (invoice.status !== 'draft')
+    throw new ApiError(
+      409,
+      'INVOICE_LOCKED',
+      'Only a draft invoice can be issued.',
+    );
+  if (invoice.booking_id) {
+    const booking = await one<{ status: string }>(
+      client,
+      'SELECT status FROM bookings WHERE id=$1',
+      [invoice.booking_id],
+    );
+    if (booking.status === 'cancelled')
+      throw new ApiError(
+        409,
+        'BOOKING_CANCELLED',
+        'A cancelled booking cannot be invoiced.',
+      );
+  }
+  const customer = await customerDetails(client, invoice.customer_id);
+  const business = await snapshotSettings(client);
+  const totals = await one<
+    InvoiceHead & { discount_type: string; discount_value: string }
+  >(client, 'SELECT * FROM invoice_summary WHERE id=$1', [invoiceId]);
+  validatePricing(totals, totals);
+  const rental = await client.query(
+    'SELECT 1 FROM rental_invoices WHERE invoice_id=$1',
+    [invoiceId],
+  );
+  const [series, prefix] = rental.rowCount
+    ? ['rental_invoice_number', business.rental_invoice_prefix]
+    : ['invoice_number', business.invoice_prefix];
+  await client.query(
+    `UPDATE invoices SET status='issued',number=$2 || '-' || nextval($5::regclass),
+      issued_at=now(),updated_at=now(),customer_snapshot=$3,business_snapshot=$4 WHERE id=$1`,
+    [invoiceId, prefix, customer, business, series],
+  );
+  await audit(client, actor, 'issued', 'invoice', invoiceId);
+  return invoiceDetail(client, invoiceId);
+}
+
 export const invoiceRouter = Router();
 invoiceRouter.get('/', async (req, res) => {
   const filters = pageQuery
@@ -278,14 +382,23 @@ invoiceRouter.get('/:id', async (req, res) =>
 );
 
 invoiceRouter.post('/from-booking', async (req, res) => {
-  const { booking_id } = z.object({ booking_id: id }).parse(req.body);
-  const result = await transaction(async (client) => {
-    const { invoiceId, created } = await draftFromBooking(client, booking_id);
+  const input = issueInput
+    .extend({ booking_id: id, issue: z.boolean().default(false) })
+    .parse(req.body);
+  const actor = account(res).id;
+  const result = await onceTransaction(req, actor, async (client) => {
+    const { invoiceId, created } = await draftFromBooking(
+      client,
+      input.booking_id,
+    );
     if (created)
-      await audit(client, account(res).id, 'created', 'invoice', invoiceId, {
-        bookingId: booking_id,
+      await audit(client, actor, 'created', 'invoice', invoiceId, {
+        bookingId: input.booking_id,
       });
-    return { data: await invoiceDetail(client, invoiceId), created };
+    const data = input.issue
+      ? await issueInvoice(client, invoiceId, actor, input.expected_total)
+      : await invoiceDetail(client, invoiceId);
+    return { data, created };
   });
   send(res, result.data, result.created ? 201 : 200);
 });
@@ -294,7 +407,8 @@ for (const method of ['post', 'put'] as const) {
   const updating = method === 'put';
   invoiceRouter[method](updating ? '/:id' : '/', async (req, res) => {
     const input = invoiceInput.parse(req.body);
-    const data = await transaction(async (client) => {
+    const device = deviceDetails(req.body);
+    const data = await onceTransaction(req, account(res).id, async (client) => {
       const settings = await snapshotSettings(client);
       const values = [
         input.customer_id,
@@ -314,6 +428,12 @@ for (const method of ['post', 'put'] as const) {
             'INVOICE_LOCKED',
             'Only draft invoices can be edited.',
           );
+        await checkVersion(
+          client,
+          'invoices',
+          invoiceId,
+          device.base_updated_at,
+        );
         if (prior.booking_id && prior.customer_id !== input.customer_id)
           throw new ApiError(
             409,
@@ -342,9 +462,9 @@ for (const method of ['post', 'put'] as const) {
         invoiceId = (
           await one<InvoiceHead>(
             client,
-            `INSERT INTO invoices(customer_id,invoice_date,package_price,discount_type,discount_value,tax_rate,currency)
-          VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-            [...values, settings.currency],
+            `INSERT INTO invoices(customer_id,invoice_date,package_price,discount_type,discount_value,tax_rate,currency,id)
+          VALUES($1,$2,$3,$4,$5,$6,$7,coalesce($8::uuid,gen_random_uuid())) RETURNING id`,
+            [...values, settings.currency, device.id ?? null],
           )
         ).id;
       }
@@ -366,56 +486,19 @@ for (const method of ['post', 'put'] as const) {
 
 invoiceRouter.post('/:id/issue', async (req, res) => {
   const invoiceId = paramId(req);
-  const result = await transaction(async (client) => {
-    const invoice = await lockInvoice(client, invoiceId);
-    if (invoice.status === 'issued') return invoiceDetail(client, invoiceId);
-    if (invoice.status !== 'draft')
-      throw new ApiError(
-        409,
-        'INVOICE_LOCKED',
-        'Only a draft invoice can be issued.',
-      );
-    if (invoice.booking_id) {
-      const booking = await one<{ status: string }>(
-        client,
-        'SELECT status FROM bookings WHERE id=$1',
-        [invoice.booking_id],
-      );
-      if (booking.status === 'cancelled')
-        throw new ApiError(
-          409,
-          'BOOKING_CANCELLED',
-          'A cancelled booking cannot be invoiced.',
-        );
-    }
-    const customer = await customerDetails(client, invoice.customer_id);
-    const business = await snapshotSettings(client);
-    const totals = await one<
-      InvoiceHead & { discount_type: string; discount_value: string }
-    >(client, 'SELECT * FROM invoice_summary WHERE id=$1', [invoiceId]);
-    validatePricing(totals, totals);
-    const rental = await client.query(
-      'SELECT 1 FROM rental_invoices WHERE invoice_id=$1',
-      [invoiceId],
-    );
-    const [series, prefix] = rental.rowCount
-      ? ['rental_invoice_number', business.rental_invoice_prefix]
-      : ['invoice_number', business.invoice_prefix];
-    await client.query(
-      `UPDATE invoices SET status='issued',number=$2 || '-' || nextval($5::regclass),
-      issued_at=now(),updated_at=now(),customer_snapshot=$3,business_snapshot=$4 WHERE id=$1`,
-      [invoiceId, prefix, customer, business, series],
-    );
-    await audit(client, account(res).id, 'issued', 'invoice', invoiceId);
-    return invoiceDetail(client, invoiceId);
-  });
+  const { expected_total } = issueInput.parse(req.body ?? {});
+  const actor = account(res).id;
+  const result = await onceTransaction(req, actor, (client) =>
+    issueInvoice(client, invoiceId, actor, expected_total),
+  );
   send(res, result);
 });
 
 invoiceRouter.post('/:id/cancel', adminOnly, async (req, res) => {
   const invoiceId = paramId(req);
   const { reason } = reasons.parse(req.body);
-  const result = await transaction(async (client) => {
+  const actor = account(res).id;
+  const result = await onceTransaction(req, actor, async (client) => {
     const invoice = await lockInvoice(client, invoiceId);
     if (invoice.status === 'cancelled')
       throw new ApiError(
@@ -440,7 +523,7 @@ invoiceRouter.post('/:id/cancel', adminOnly, async (req, res) => {
       "UPDATE invoices SET status='cancelled',cancelled_reason=$2,updated_at=now() WHERE id=$1",
       [invoiceId, reason],
     );
-    await audit(client, account(res).id, 'cancelled', 'invoice', invoiceId, {
+    await audit(client, actor, 'cancelled', 'invoice', invoiceId, {
       reason,
     });
     return invoiceDetail(client, invoiceId);
