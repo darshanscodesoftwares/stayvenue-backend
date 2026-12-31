@@ -1,6 +1,13 @@
 import type { Response } from 'express';
 import type { PrintableInvoice } from './invoices.js';
-import { amount, makePdf, margin, moneyWords } from './print.js';
+import {
+  amount,
+  documentName,
+  makePdf,
+  margin,
+  moneyWords,
+  proformaNote,
+} from './print.js';
 
 const line = '#4b4b4b';
 const shade = '#c9c9c9';
@@ -15,7 +22,7 @@ export function printRentalInvoice(
   inline: boolean,
 ) {
   const { business, customer, rental } = invoice;
-  const pdf = makePdf(res, invoice.number ?? 'draft-invoice', inline);
+  const pdf = makePdf(res, documentName(invoice), inline);
   const width = pdf.page.width - margin * 2;
   const bottom = pdf.page.height - margin;
   const right = margin + width;
@@ -91,19 +98,23 @@ export function printRentalInvoice(
       size: 15,
       align: 'center',
     }) + 6;
+  const proforma = invoice.proforma === true;
   band(
-    invoice.status === 'cancelled'
-      ? 'CANCELLED INVOICE'
-      : invoice.status === 'draft'
-        ? 'DRAFT INVOICE'
-        : Number(invoice.tax) > 0
-          ? 'TAX INVOICE'
-          : 'INVOICE',
+    proforma
+      ? 'PROFORMA INVOICE'
+      : invoice.status === 'cancelled'
+        ? 'CANCELLED INVOICE'
+        : invoice.status === 'draft'
+          ? 'DRAFT INVOICE'
+          : Number(invoice.tax) > 0
+            ? 'TAX INVOICE'
+            : 'INVOICE',
     19,
   );
 
   // Who it is from and for
   const [year, month, day] = invoice.invoice_day.split('-');
+  if (proforma) write(proformaNote, margin + pad, y + 6, width - 130);
   y =
     write(`Date: ${day}.${month}.${year}`, margin + pad, y + 6, width - 16, {
       strong: true,
@@ -149,7 +160,9 @@ export function printRentalInvoice(
   );
   y = Math.max(from, client) + 10;
   write(
-    'INVOICE NO: ' + (invoice.number ?? 'given when issued'),
+    proforma
+      ? 'MONTH: ' + (rental?.month_label ?? '')
+      : 'INVOICE NO: ' + (invoice.number ?? 'given when issued'),
     margin + pad,
     y,
     half - pad * 2,
@@ -164,7 +177,7 @@ export function printRentalInvoice(
   rule(y);
   y =
     write(
-      `INVOICE FOR SHOP RENT AND MAINTENANCE - ${rental?.month_label ?? ''}`.toUpperCase(),
+      `${proforma ? 'PROFORMA' : 'INVOICE'} FOR SHOP RENT AND MAINTENANCE - ${rental?.month_label ?? ''}`.toUpperCase(),
       margin + pad,
       y + 6,
       width - pad * 2,
@@ -298,10 +311,26 @@ export function printRentalInvoice(
       ['GST', `@ ${Number(invoice.tax_rate)}%`, amount(invoice.tax)] as const,
     ]),
     ...(roundOff ? [['Round off', '', amount(String(roundOff))] as const] : []),
-    ['Value of this Invoice including GST', '', amount(invoice.total), true],
-    // Left empty to fill in by hand; the app does not record TDS.
-    ['Less TDS deduction', '@', ''],
-    ['Net Amount receivable', '', amount(invoice.total), true],
+    ...(proforma
+      ? [
+          [
+            'Expected total including GST',
+            '',
+            amount(invoice.total),
+            true,
+          ] as const,
+        ]
+      : ([
+          [
+            'Value of this Invoice including GST',
+            '',
+            amount(invoice.total),
+            true,
+          ],
+          // Left empty to fill in by hand; the app does not record TDS.
+          ['Less TDS deduction', '@', ''],
+          ['Net Amount receivable', '', amount(invoice.total), true],
+        ] as const)),
   ].map((entry) => [...entry] as [string, string, string, boolean?]);
   room(totals.length * 18.5);
   for (const [caption, note, value, strong] of totals)

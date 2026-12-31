@@ -87,6 +87,14 @@ export const amount = (value: string) =>
   });
 export const margin = 34;
 const border = '#52605b';
+export const proformaNote =
+  'This is not a tax invoice. It shows the expected charges and is not a receipt.';
+/** The number given on issue, or a file name for what is not issued yet. */
+export const documentName = (invoice: PrintableInvoice) =>
+  invoice.number ??
+  (invoice.proforma
+    ? 'proforma-' + (invoice.booking_reference ?? invoice.invoice_day)
+    : 'draft-invoice');
 
 export function makePdf(res: Response, identifier: string, inline: boolean) {
   res.set({
@@ -112,15 +120,16 @@ export function printInvoice(
   invoice: PrintableInvoice,
   inline: boolean,
 ) {
-  const identifier = invoice.number ?? 'draft-invoice';
-  const pdf = makePdf(res, identifier, inline);
+  const proforma = invoice.proforma === true;
+  const pdf = makePdf(res, documentName(invoice), inline);
   const width = pdf.page.width - margin * 2;
   const bottom = pdf.page.height - margin;
   const business = invoice.business;
   const customer = invoice.customer;
   const rental = invoice.rental;
-  const title =
-    invoice.status === 'cancelled'
+  const title = proforma
+    ? 'Proforma invoice'
+    : invoice.status === 'cancelled'
       ? 'Cancelled invoice'
       : invoice.status === 'draft'
         ? 'Draft invoice'
@@ -151,6 +160,10 @@ export function printInvoice(
     .fontSize(17)
     .text(title.toUpperCase(), margin, margin, { width, align: 'center' });
   let y = margin + 29;
+  if (proforma) {
+    label(proformaNote, margin, y - 5, width, false, 'center');
+    y += 12;
+  }
   const band = '#303437';
   const supplier = [
     business.address,
@@ -199,8 +212,10 @@ export function printInvoice(
   const supplierWidth = width - metaWidth;
   const logoOffset = business.logo ? 65 : 0;
   const metadata = [
-    ['Invoice No.', invoice.number ?? 'Assigned when issued'],
-    ['Invoice Date', invoice.invoice_day],
+    ...(proforma
+      ? []
+      : [['Invoice No.', invoice.number ?? 'Assigned when issued']]),
+    [proforma ? 'Date' : 'Invoice Date', invoice.invoice_day],
     ...(invoice.booking_reference
       ? [['Booking', invoice.booking_reference]]
       : []),
@@ -349,6 +364,7 @@ export function printInvoice(
           100,
       ) / 100
     : 0;
+  const totalCaption = proforma ? 'Expected total' : 'Total Invoice Value';
   const totals = [
     ['Line subtotal', amount(invoice.subtotal)],
     ...(invoice.package_price === null
@@ -373,9 +389,13 @@ export function printInvoice(
           ]
         : []),
     ...(roundOff ? [['Round off', amount(String(roundOff))]] : []),
-    ['Total Invoice Value', `${invoice.currency} ${amount(invoice.total)}`],
-    ['Payments received (net)', amount(invoice.paid)],
-    ['Balance due', `${invoice.currency} ${amount(invoice.balance)}`],
+    [totalCaption, `${invoice.currency} ${amount(invoice.total)}`],
+    ...(proforma && !Number(invoice.paid)
+      ? []
+      : [
+          ['Payments received (net)', amount(invoice.paid)],
+          ['Balance due', `${invoice.currency} ${amount(invoice.balance)}`],
+        ]),
   ];
   const words =
     'Amount in words: ' + moneyWords(invoice.total, invoice.currency);
@@ -401,7 +421,7 @@ export function printInvoice(
   if (blankHeight) cells([], blankHeight);
   if (y + summaryHeight > bottom) turnPage();
   for (const [caption, value] of totals) {
-    if (caption === 'Total Invoice Value') {
+    if (caption === totalCaption) {
       pdf.rect(margin, y, width, 19).fill(band);
       reverseLabel(caption, margin + 8, y + 5, width - 124);
       reverseLabel(value ?? '', margin + width - 116, y + 5, 108, 'right');

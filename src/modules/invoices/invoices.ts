@@ -1,5 +1,5 @@
 import { gstBreakdown } from '../billing/gst.js';
-import { Router } from 'express';
+import { Router, type Response } from 'express';
 import { z } from 'zod';
 import type { Db } from '../../database/query.js';
 import { audit, db, one, paginate, transaction } from '../../database/query.js';
@@ -57,6 +57,7 @@ type InvoiceHead = {
   currency: string;
   invoice_day: string;
   booking_reference: string | null;
+  cancellation: object | null;
   priced_subtotal: string;
   subtotal: string;
   package_price: string | null;
@@ -132,7 +133,10 @@ async function invoiceDetail(client: Db, invoiceId: string) {
   };
 }
 
-export type PrintableInvoice = Awaited<ReturnType<typeof invoiceDetail>>;
+export type PrintableInvoice = Awaited<ReturnType<typeof invoiceDetail>> & {
+  /** Printed as a price estimate to send before the real invoice. */
+  proforma?: boolean;
+};
 
 async function lockInvoice(client: Db, invoiceId: string) {
   const link = await one<{ booking_id: string | null }>(
@@ -172,6 +176,59 @@ export async function setItems(
       ],
     );
   }
+}
+
+/** The booking's current invoice, or a new draft with the same charges. */
+async function draftFromBooking(client: Db, booking_id: string) {
+  const booking = await one(
+    client,
+    'SELECT * FROM bookings WHERE id=$1 FOR UPDATE',
+    [booking_id],
+  );
+  if (booking.status === 'cancelled')
+    throw new ApiError(
+      409,
+      'BOOKING_CANCELLED',
+      'A cancelled booking cannot be invoiced.',
+    );
+  const existing = await client.query<{ id: string }>(
+    "SELECT id FROM invoices WHERE booking_id=$1 AND status <> 'cancelled'",
+    [booking_id],
+  );
+  if (existing.rows[0])
+    return { invoiceId: existing.rows[0].id, created: false };
+  const settings = await snapshotSettings(client);
+  const invoice = await one<InvoiceHead>(
+    client,
+    `INSERT INTO invoices
+      (booking_id,customer_id,invoice_date,package_price,discount_type,discount_value,tax_rate,currency)
+      VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
+    [
+      booking_id,
+      booking.customer_id,
+      settings.today,
+      booking.package_price,
+      booking.discount_type,
+      booking.discount_value,
+      booking.tax_rate,
+      booking.currency,
+    ],
+  );
+  await client.query(
+    'DELETE FROM gst_profiles WHERE record_id=$1 AND NOT EXISTS(SELECT 1 FROM gst_profiles WHERE record_id=$2)',
+    [invoice.id, booking_id],
+  );
+  // The invoice keeps the rate the booking was quoted at.
+  await client.query(
+    'UPDATE gst_profiles SET gst_rate=booking.gst_rate FROM gst_profiles booking WHERE gst_profiles.record_id=$1 AND booking.record_id=$2',
+    [invoice.id, booking_id],
+  );
+  await client.query(
+    `INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position)
+      SELECT $1,kind,description,quantity,unit,unit_price,position FROM booking_items WHERE booking_id=$2`,
+    [invoice.id, booking_id],
+  );
+  return { invoiceId: invoice.id, created: true };
 }
 
 export const invoiceRouter = Router();
@@ -217,61 +274,12 @@ invoiceRouter.get('/:id', async (req, res) =>
 invoiceRouter.post('/from-booking', async (req, res) => {
   const { booking_id } = z.object({ booking_id: id }).parse(req.body);
   const result = await transaction(async (client) => {
-    const booking = await one(
-      client,
-      'SELECT * FROM bookings WHERE id=$1 FOR UPDATE',
-      [booking_id],
-    );
-    if (booking.status === 'cancelled')
-      throw new ApiError(
-        409,
-        'BOOKING_CANCELLED',
-        'A cancelled booking cannot be invoiced.',
-      );
-    const existing = await client.query<{ id: string }>(
-      "SELECT id FROM invoices WHERE booking_id=$1 AND status <> 'cancelled'",
-      [booking_id],
-    );
-    if (existing.rows[0])
-      return {
-        data: await invoiceDetail(client, existing.rows[0].id),
-        created: false,
-      };
-    const settings = await snapshotSettings(client);
-    const invoice = await one<InvoiceHead>(
-      client,
-      `INSERT INTO invoices
-      (booking_id,customer_id,invoice_date,package_price,discount_type,discount_value,tax_rate,currency)
-      VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING id`,
-      [
-        booking_id,
-        booking.customer_id,
-        settings.today,
-        booking.package_price,
-        booking.discount_type,
-        booking.discount_value,
-        booking.tax_rate,
-        booking.currency,
-      ],
-    );
-    await client.query(
-      'DELETE FROM gst_profiles WHERE record_id=$1 AND NOT EXISTS(SELECT 1 FROM gst_profiles WHERE record_id=$2)',
-      [invoice.id, booking_id],
-    );
-    // The invoice keeps the rate the booking was quoted at.
-    await client.query(
-      'UPDATE gst_profiles SET gst_rate=booking.gst_rate FROM gst_profiles booking WHERE gst_profiles.record_id=$1 AND booking.record_id=$2',
-      [invoice.id, booking_id],
-    );
-    await client.query(
-      `INSERT INTO invoice_items(invoice_id,kind,description,quantity,unit,unit_price,position)
-      SELECT $1,kind,description,quantity,unit,unit_price,position FROM booking_items WHERE booking_id=$2`,
-      [invoice.id, booking_id],
-    );
-    await audit(client, account(res).id, 'created', 'invoice', invoice.id, {
-      bookingId: booking_id,
-    });
-    return { data: await invoiceDetail(client, invoice.id), created: true };
+    const { invoiceId, created } = await draftFromBooking(client, booking_id);
+    if (created)
+      await audit(client, account(res).id, 'created', 'invoice', invoiceId, {
+        bookingId: booking_id,
+      });
+    return { data: await invoiceDetail(client, invoiceId), created };
   });
   send(res, result.data, result.created ? 201 : 200);
 });
@@ -434,16 +442,62 @@ invoiceRouter.post('/:id/cancel', adminOnly, async (req, res) => {
   send(res, result);
 });
 
-invoiceRouter.get('/:id/pdf', async (req, res) => {
-  const invoice = await invoiceDetail(db(), paramId(req));
+async function sendPdf(
+  res: Response,
+  invoice: Awaited<ReturnType<typeof invoiceDetail>>,
+  inline: boolean,
+  proforma = false,
+) {
+  if (proforma && (invoice.status !== 'draft' || invoice.cancellation))
+    throw new ApiError(
+      409,
+      'PROFORMA_UNAVAILABLE',
+      'A proforma is only for charges that have not been invoiced yet.',
+    );
+  if (
+    proforma &&
+    !invoice.rental &&
+    !invoice.items.some((item) => item.kind === 'venue')
+  )
+    throw new ApiError(
+      409,
+      'PROFORMA_UNAVAILABLE',
+      'A proforma is only for the hall and shop rent, not for rooms.',
+    );
   const currentBusiness = await snapshotSettings(db());
   const print = invoice.rental ? printRentalInvoice : printInvoice;
   print(
     res,
     {
       ...invoice,
+      proforma,
       business: { ...invoice.business, logo: currentBusiness.logo },
     },
-    req.query.inline === 'true',
+    inline,
   );
+}
+
+invoiceRouter.get('/:id/pdf', async (req, res) => {
+  await sendPdf(
+    res,
+    await invoiceDetail(db(), paramId(req)),
+    req.query.inline === 'true',
+    req.query.proforma === 'true',
+  );
+});
+
+/** Priced exactly like the invoice would be, without creating one. */
+invoiceRouter.get('/proforma/:id', async (req, res) => {
+  const bookingId = paramId(req);
+  const client = await db().connect();
+  let invoice;
+  try {
+    await client.query('BEGIN');
+    const { invoiceId } = await draftFromBooking(client, bookingId);
+    invoice = await invoiceDetail(client, invoiceId);
+  } finally {
+    await client.query('ROLLBACK').catch(() => undefined);
+    client.release();
+  }
+  await sendPdf(res, invoice, true, true);
 });
