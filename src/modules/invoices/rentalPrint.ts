@@ -161,7 +161,7 @@ export function printRentalInvoice(
   y = Math.max(from, client) + 10;
   write(
     proforma
-      ? 'MONTH: ' + (rental?.month_label ?? '')
+      ? 'PERIOD: ' + (rental?.month_label ?? '')
       : 'INVOICE NO: ' + (invoice.number ?? 'given when issued'),
     margin + pad,
     y,
@@ -173,7 +173,18 @@ export function printRentalInvoice(
     strong: true,
     size: 10.5,
   });
-  y += Math.max(20, height(shop, half - pad * 2, true, 10.5) + 6);
+  const top = height(shop, half - pad * 2, true, 10.5);
+  if (rental?.rental_ends) {
+    const [endYear, endMonth, endDay] = rental.rental_ends.split('-');
+    write(
+      `Rental ends: ${endDay}.${endMonth}.${endYear}`,
+      margin + half + pad,
+      y + top + 1,
+      half - pad * 2,
+    );
+    y += 13;
+  }
+  y += Math.max(20, top + 6);
   rule(y);
   y =
     write(

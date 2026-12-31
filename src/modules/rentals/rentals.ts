@@ -37,6 +37,9 @@ const leaseInput = z
 /** A rental counts for every month it covers at least one day of. */
 const coversMonth = `lease.starts_on < ($1::date + interval '1 month')
   AND (lease.ends_on IS NULL OR lease.ends_on >= $1::date)`;
+/** A month's bill starts on the rental's own day, if it has not ended by then. */
+const periodStart = 'rental_period_start(lease.starts_on,$1::date)';
+const billable = `(${coversMonth} AND ${periodStart} <= coalesce(lease.ends_on,'infinity'))`;
 const currentBill = `SELECT 1 FROM rental_invoices bill JOIN invoices i ON i.id=bill.invoice_id
   WHERE bill.lease_id=lease.id AND bill.month=$1::date AND i.status<>'cancelled'`;
 
@@ -53,6 +56,7 @@ rentalRouter.get('/', async (req, res) => {
       customer.email,customer.address,customer.gstin,
       lease.monthly_rent::text,lease.monthly_maintenance::text,lease.security_deposit::text,
       lease.starts_on::text,lease.ends_on::text,
+      ${billable} AS billable,${periodStart}::text AS period_start,${periodStart}<=$2::date AS due,
       bill.id AS invoice_id,bill.number AS invoice_number,bill.status AS invoice_status,
       bill.payment_status,bill.total,bill.balance,
       coalesce((SELECT sum(summary.balance) FROM rental_invoices past
@@ -67,7 +71,7 @@ rentalRouter.get('/', async (req, res) => {
      ) bill ON true
      WHERE shop.active OR lease.id IS NOT NULL
      ORDER BY shop.number,lease.starts_on`,
-    [chosen + '-01'],
+    [chosen + '-01', settings.today],
   );
   send(res, { month: chosen, currency: settings.currency, items: rows });
 });
@@ -108,12 +112,18 @@ for (const method of ['post', 'put'] as const) {
       ];
       const result = await transaction(async (client) => {
         const prior = updating
-          ? await one<{ id: string; shop_id: string; customer_id: string }>(
+          ? await one<{
+              id: string;
+              shop_id: string;
+              customer_id: string;
+              starts_on: string;
+            }>(
               client,
-              'SELECT id,shop_id,customer_id FROM shop_leases WHERE id=$1',
+              'SELECT id,shop_id,customer_id,starts_on::text FROM shop_leases WHERE id=$1',
               [paramId(req)],
             )
           : null;
+        const { today } = await one<Settings>(client, settingsSql);
         const shopId = prior?.shop_id ?? id.parse(req.body.shop_id);
         // Two people cannot give the same shop to different tenants.
         await one(client, 'SELECT id FROM shops WHERE id=$1 FOR UPDATE', [
@@ -141,10 +151,16 @@ for (const method of ['post', 'put'] as const) {
             )
           : await one<{ id: string }>(
               client,
-              `INSERT INTO shop_leases(customer_id,monthly_rent,monthly_maintenance,security_deposit,starts_on,ends_on,shop_id)
-                VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
-              [...values, shopId],
+              `INSERT INTO shop_leases(customer_id,monthly_rent,monthly_maintenance,security_deposit,starts_on,ends_on,shop_id,billed_through)
+                VALUES($1,$2,$3,$4,$5,$6,$7,rental_billed_before($5,$8)) RETURNING id`,
+              [...values, shopId, today],
             );
+        if (prior && prior.starts_on !== input.starts_on)
+          await client.query(
+            `UPDATE shop_leases SET billed_through=rental_billed_before(starts_on,$2)
+              WHERE id=$1 AND NOT EXISTS(SELECT 1 FROM rental_invoices WHERE lease_id=$1)`,
+            [prior.id, today],
+          );
         // Anyone renting a shop is listed as a tenant.
         await client.query(
           "UPDATE customers SET kind='tenant' WHERE id=$1 AND kind<>'tenant'",
@@ -157,6 +173,7 @@ for (const method of ['post', 'put'] as const) {
           'shop_lease',
           lease.id,
         );
+        await billDue(client, lease.id);
         return lease;
       });
       send(res, result, updating ? 200 : 201);
@@ -164,16 +181,134 @@ for (const method of ['post', 'put'] as const) {
   );
 }
 
-/** Creates the month's missing bills as drafts, to check before issuing. */
+/** Drafts a month's bills, skipping any rental already billed for it. */
+async function billMonth(
+  client: Db,
+  bill: { month: string; lease: string | null; dueOnly: boolean },
+  actor: string | null,
+) {
+  const settings = await one<Settings>(client, settingsSql);
+  // Locked first, then checked, so a double click cannot bill a month twice.
+  await client.query(
+    `SELECT lease.id FROM shop_leases lease WHERE ${coversMonth}
+      AND ($2::uuid IS NULL OR lease.id=$2) ORDER BY lease.id FOR UPDATE`,
+    [bill.month, bill.lease],
+  );
+  const { rows } = await client.query<{
+    id: string;
+    customer_id: string;
+    shop: string;
+    monthly_rent: string;
+    monthly_maintenance: string;
+    starts: string;
+    ends: string;
+    ends_on: string | null;
+    label: string;
+  }>(
+    `SELECT id,customer_id,shop,monthly_rent,monthly_maintenance,ends_on::text,starts::text,ends::text,
+      CASE WHEN extract(day FROM starts)=1 AND ends=(starts + interval '1 month')::date - 1
+        THEN 'for the month of ' || to_char(starts,'FMMonth YYYY')
+        ELSE 'from ' || to_char(starts,'FMDD Mon YYYY') || ' to ' || to_char(ends,'FMDD Mon YYYY') END AS label
+     FROM (SELECT lease.id,lease.customer_id,shop.number AS shop,lease.monthly_rent::text,
+        lease.monthly_maintenance::text,lease.ends_on,${periodStart} AS starts,
+        least(rental_period_start(lease.starts_on,($1::date + interval '1 month')::date) - 1,lease.ends_on) AS ends
+       FROM shop_leases lease JOIN shops shop ON shop.id=lease.shop_id
+       WHERE ${billable} AND ($2::uuid IS NULL OR lease.id=$2) AND NOT EXISTS(${currentBill})
+         AND (NOT $3::boolean OR ${periodStart}<=$4::date)) due
+     ORDER BY shop`,
+    [bill.month, bill.lease, bill.dueOnly, settings.today],
+  );
+  const invoices: string[] = [];
+  for (const lease of rows) {
+    const invoice = await one<{ id: string }>(
+      client,
+      `INSERT INTO invoices(customer_id,invoice_date,discount_type,discount_value,tax_rate,currency)
+        VALUES($1,$2,'fixed',0,$3,$4) RETURNING id`,
+      [lease.customer_id, settings.today, settings.tax_rate, settings.currency],
+    );
+    await client.query(
+      `INSERT INTO rental_invoices(invoice_id,lease_id,month,shop,period_start,period_end,rental_ends)
+        VALUES($1,$2,$3,$4,$5,$6,$7)`,
+      [
+        invoice.id,
+        lease.id,
+        bill.month,
+        lease.shop,
+        lease.starts,
+        lease.ends,
+        lease.ends_on,
+      ],
+    );
+    const line = { quantity: '1', unit: 'month', kind: 'rent' as const };
+    await setItems(client, invoice.id, [
+      {
+        ...line,
+        description: `Shop rent ${lease.label}`,
+        unit_price: lease.monthly_rent,
+        hsn: rentCode,
+      },
+      ...(Number(lease.monthly_maintenance) > 0
+        ? [
+            {
+              ...line,
+              description: `Common Area Maintenance Charges (CAM) ${lease.label}`,
+              unit_price: lease.monthly_maintenance,
+              hsn: maintenanceCode,
+            },
+          ]
+        : []),
+    ]);
+    await audit(client, actor, 'created', 'invoice', invoice.id, {
+      leaseId: lease.id,
+      month: bill.month.slice(0, 7),
+      automatic: actor === null,
+    });
+    invoices.push(invoice.id);
+  }
+  return invoices;
+}
+
+/** Drafts every bill whose start date has come, once per rental and month. */
+async function billDue(client: Db, only: string | null = null) {
+  const { today } = await one<Settings>(client, settingsSql);
+  await client.query(
+    'SELECT id FROM shop_leases WHERE $1::uuid IS NULL OR id=$1 ORDER BY id FOR UPDATE',
+    [only],
+  );
+  const { rows } = await client.query<{ id: string; month: string }>(
+    `SELECT lease.id,due.month::date::text AS month FROM shop_leases lease
+      CROSS JOIN LATERAL generate_series(
+        greatest(lease.billed_through + interval '1 month',date_trunc('month',lease.starts_on)),
+        date_trunc('month',$1::date),interval '1 month') AS due(month)
+      WHERE ($2::uuid IS NULL OR lease.id=$2)
+        AND rental_period_start(lease.starts_on,due.month::date)<=least($1::date,lease.ends_on)
+      ORDER BY due.month,lease.id`,
+    [today, only],
+  );
+  let created = 0;
+  for (const { id: lease, month: due } of rows) {
+    created += (
+      await billMonth(client, { month: due, lease, dueOnly: true }, null)
+    ).length;
+    await client.query('UPDATE shop_leases SET billed_through=$2 WHERE id=$1', [
+      lease,
+      due,
+    ]);
+  }
+  return created;
+}
+export const createDueBills = () => transaction((client) => billDue(client));
+
+/** Creates missing bills as drafts, to check before issuing. One shop can be billed early. */
 rentalRouter.post('/bills', async (req, res) => {
   const input = z.object({ month, lease_id: id.optional() }).parse(req.body);
   const first = input.month + '-01';
   const created = await transaction(async (client) => {
-    const settings = await one<Settings>(client, settingsSql);
+    const { today } = await one<Settings>(client, settingsSql);
     const { early } = await one<{ early: boolean }>(
       client,
       `SELECT $1::date > date_trunc('month',$2::date) + interval '1 month' AS early`,
-      [first, settings.today],
+      [first, today],
     );
     if (early)
       throw new ApiError(
@@ -181,72 +316,15 @@ rentalRouter.post('/bills', async (req, res) => {
         'BILL_TOO_EARLY',
         'Bills can be created up to one month ahead.',
       );
-    // Locked first, then checked, so a double click cannot bill a month twice.
-    await client.query(
-      `SELECT lease.id FROM shop_leases lease WHERE ${coversMonth}
-        AND ($2::uuid IS NULL OR lease.id=$2) ORDER BY lease.id FOR UPDATE`,
-      [first, input.lease_id ?? null],
+    return billMonth(
+      client,
+      {
+        month: first,
+        lease: input.lease_id ?? null,
+        dueOnly: !input.lease_id,
+      },
+      account(res).id,
     );
-    const { rows } = await client.query<{
-      id: string;
-      customer_id: string;
-      shop: string;
-      monthly_rent: string;
-      monthly_maintenance: string;
-      label: string;
-    }>(
-      `SELECT lease.id,lease.customer_id,shop.number AS shop,lease.monthly_rent::text,
-        lease.monthly_maintenance::text,to_char($1::date,'FMMonth YYYY') AS label
-       FROM shop_leases lease JOIN shops shop ON shop.id=lease.shop_id
-       WHERE ${coversMonth} AND ($2::uuid IS NULL OR lease.id=$2) AND NOT EXISTS(${currentBill})
-       ORDER BY shop.number`,
-      [first, input.lease_id ?? null],
-    );
-    const invoices: string[] = [];
-    for (const lease of rows) {
-      const invoice = await one<{ id: string }>(
-        client,
-        `INSERT INTO invoices(customer_id,invoice_date,discount_type,discount_value,tax_rate,currency)
-          VALUES($1,$2,'fixed',0,$3,$4) RETURNING id`,
-        [
-          lease.customer_id,
-          settings.today,
-          settings.tax_rate,
-          settings.currency,
-        ],
-      );
-      await client.query(
-        'INSERT INTO rental_invoices(invoice_id,lease_id,month,shop) VALUES($1,$2,$3,$4)',
-        [invoice.id, lease.id, first, lease.shop],
-      );
-      const line = { quantity: '1', unit: 'month' };
-      await setItems(client, invoice.id, [
-        {
-          ...line,
-          kind: 'rent',
-          description: `Shop rent for the month of ${lease.label}`,
-          unit_price: lease.monthly_rent,
-          hsn: rentCode,
-        },
-        ...(Number(lease.monthly_maintenance) > 0
-          ? [
-              {
-                ...line,
-                kind: 'rent' as const,
-                description: `Common Area Maintenance Charges (CAM) for the month of ${lease.label}`,
-                unit_price: lease.monthly_maintenance,
-                hsn: maintenanceCode,
-              },
-            ]
-          : []),
-      ]);
-      await audit(client, account(res).id, 'created', 'invoice', invoice.id, {
-        leaseId: lease.id,
-        month: input.month,
-      });
-      invoices.push(invoice.id);
-    }
-    return invoices;
   });
   send(res, { created: created.length, invoices: created }, 201);
 });

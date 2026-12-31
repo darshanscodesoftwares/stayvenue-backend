@@ -35,7 +35,7 @@ export async function transaction<T>(
 
 export async function audit(
   runner: Db,
-  user: string,
+  user: string | null,
   action: string,
   entity: string,
   entityId: string | null,

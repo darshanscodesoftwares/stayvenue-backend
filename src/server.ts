@@ -1,6 +1,7 @@
 import { app } from './app.js';
 import { env } from './config/env.js';
 import { closeDatabasePool } from './database/pool.js';
+import { createDueBills } from './modules/rentals/rentals.js';
 
 const server = app.listen(env.PORT, () => {
   console.info(
@@ -13,7 +14,19 @@ server.on('error', (error) => {
   process.exitCode = 1;
 });
 
+// Free hosting sleeps when unused, so this also runs each time the server wakes.
+async function billRentals() {
+  try {
+    const created = await createDueBills();
+    if (created) console.info(`Created ${created} rental draft bills`);
+  } catch (error) {
+    console.error('Automatic rental bills failed', error);
+  }
+}
+
 server.once('listening', () => {
+  void billRentals();
+  setInterval(() => void billRentals(), 15 * 60_000).unref();
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
 });

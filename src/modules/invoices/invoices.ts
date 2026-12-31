@@ -114,8 +114,14 @@ async function invoiceDetail(client: Db, invoiceId: string) {
     shop: string;
     month: string;
     month_label: string;
+    period_start: string | null;
+    period_end: string | null;
+    rental_ends: string | null;
   }>(
-    `SELECT shop,to_char(month,'YYYY-MM') AS month,to_char(month,'FMMonth YYYY') AS month_label
+    `SELECT shop,to_char(month,'YYYY-MM') AS month,period_start::text,period_end::text,rental_ends::text,
+      CASE WHEN period_start IS NULL OR (extract(day FROM period_start)=1 AND period_end=(period_start + interval '1 month')::date - 1)
+        THEN to_char(month,'FMMonth YYYY')
+        ELSE to_char(period_start,'FMDD Mon YYYY') || ' to ' || to_char(period_end,'FMDD Mon YYYY') END AS month_label
       FROM rental_invoices WHERE invoice_id=$1`,
     [invoiceId],
   );
@@ -246,7 +252,7 @@ invoiceRouter.get('/', async (req, res) => {
     res,
     await paginate(
       `SELECT id,number,booking_reference,booking_id,customer_name,status,invoice_date::text AS invoice_day,
-    created_at,payment_status,total,paid,balance,currency,rental.shop,to_char(rental.month,'YYYY-MM') AS rental_month
+    created_at,payment_status,total,paid,balance,currency,rental.shop,to_char(rental.month,'YYYY-MM') AS rental_month,rental.period_start::text,rental.period_end::text
     FROM invoice_summary LEFT JOIN rental_invoices rental ON rental.invoice_id=invoice_summary.id
     WHERE (coalesce(number,'Draft') || ' ' || customer_name || ' ' || coalesce(booking_reference,'') || ' ' || coalesce(rental.shop,'')) ILIKE '%' || $1 || '%'
       AND ($2::text IS NULL OR status=$2) AND ($3::text IS NULL OR payment_status=$3) AND ($4::uuid IS NULL OR customer_id=$4)
